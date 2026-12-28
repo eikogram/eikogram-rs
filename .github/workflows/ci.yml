@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check lints (default features)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Check lints (raster feature)
+        run: cargo clippy --features raster --all-targets --locked -- -D warnings
+
+      - name: Check lints (gradients + raster features)
+        run: cargo clippy --features gradients,raster --all-targets --locked -- -D warnings
+
+      - name: Run tests (default features)
+        run: cargo test --locked
+
+      - name: Run tests (raster feature)
+        run: cargo test --features raster --locked
+
+      - name: Run tests (gradients + raster features)
+        run: cargo test --features gradients,raster --locked
