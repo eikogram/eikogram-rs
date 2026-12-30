@@ -67,12 +67,22 @@
 //! vocabulary exhaustively; with the feature off the public types, variants,
 //! fields, and behaviour are exactly those of `eikogram` 0.1.x.
 //!
+//! The optional `diagnostics` feature carries the diagnostics-v1 report
+//! model ([`diagnostics`]): a `Report` carrying a `Producer`, the `Profile`
+//! checked, the verdict, the derived `Summary` and the ordered `Diagnostic`
+//! list, with its canonical serde JSON wire form. The feature is off by
+//! default so model-only consumers keep the crate's zero-dependency
+//! footprint.
+//!
 //! ## Boundaries
 //!
 //! Pure data; deterministic construction; zero format concepts. EMF mapping
 //! lives in the emf workspace; SVG projection lives in the `eikogram-svg`
-//! crate; this crate serializes nothing.
+//! crate; this crate serializes nothing outside the optional `diagnostics`
+//! wire form.
 
+#[cfg(feature = "diagnostics")]
+pub mod diagnostics;
 pub mod drawing;
 pub mod geometry;
 pub mod paint;
