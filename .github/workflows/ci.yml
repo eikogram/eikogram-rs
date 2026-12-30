@@ -32,6 +32,12 @@ jobs:
       - name: Check lints (gradients + raster features)
         run: cargo clippy --features gradients,raster --all-targets --locked -- -D warnings
 
+      - name: Check lints (diagnostics feature)
+        run: cargo clippy --features diagnostics --all-targets --locked -- -D warnings
+
+      - name: Check lints (all features)
+        run: cargo clippy --all-features --all-targets --locked -- -D warnings
+
       - name: Run tests (default features)
         run: cargo test --locked
 
@@ -40,3 +46,9 @@ jobs:
 
       - name: Run tests (gradients + raster features)
         run: cargo test --features gradients,raster --locked
+
+      - name: Run tests (diagnostics feature)
+        run: cargo test --features diagnostics --locked
+
+      - name: Run tests (all features)
+        run: cargo test --all-features --locked

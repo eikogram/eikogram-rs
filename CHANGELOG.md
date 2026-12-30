@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Diagnostics-v1 report model folded in behind the `diagnostics` feature (formerly the standalone lens-core crate)
 - Release
 - Gradient/alpha paint vocabulary behind the gradients feature ([#199](https://github.com/eikogram/eikogram-svg-ruby/pull/199))
 
