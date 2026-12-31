@@ -4,13 +4,14 @@ use std::collections::HashMap;
 
 use crate::{
     Arrangement, BareRect, ClipShape, Color, Dash, DeviceBrush, DevicePaint, Draw, DrawBody,
-    Drawing, Fill, FillStyle, Item, LineCap as ModelLineCap, LineJoin as ModelLineJoin, LossReport,
-    Matrix, PathGeometry, PathPaint, Stroke, Width,
+    Drawing, Fill, FillStyle, HatchPatternDef, HatchStyle, ImageArrangement, ImageDraw, Item,
+    LineCap as ModelLineCap, LineJoin as ModelLineJoin, LossReport, Matrix, PathGeometry,
+    PathPaint, Raster, RasterFormat, RasterPatternDef, Stroke, Width,
 };
 use eikopixel::Surface;
 use tiny_skia::{
-    Color as SkColor, FillRule, LineCap, LineJoin, Mask, Paint, Path, Pixmap, Stroke as SkStroke,
-    StrokeDash, Transform,
+    Color as SkColor, FillRule, FilterQuality, IntSize, LineCap, LineJoin, Mask, Paint, Path,
+    PathBuilder, Pattern, Pixmap, SpreadMode, Stroke as SkStroke, StrokeDash, Transform,
 };
 
 use super::geometry;
@@ -35,10 +36,54 @@ struct StrokeSpec {
     miter_limit: f32,
 }
 
-/// A resolved fill: colour and alpha in `0..=1`.
-struct FillSpec {
-    color: Color,
-    alpha: f32,
+/// A resolved fill: a solid colour or a reference to a defined pattern,
+/// with its alpha in `0..=1`.
+enum FillSpec {
+    Solid { color: Color, alpha: f32 },
+    RasterPattern { id: String, alpha: f32 },
+    Hatch { id: String, alpha: f32 },
+}
+
+impl FillSpec {
+    fn alpha(&self) -> f32 {
+        match self {
+            FillSpec::Solid { alpha, .. }
+            | FillSpec::RasterPattern { alpha, .. }
+            | FillSpec::Hatch { alpha, .. } => *alpha,
+        }
+    }
+
+    fn alpha_mut(&mut self) -> &mut f32 {
+        match self {
+            FillSpec::Solid { alpha, .. }
+            | FillSpec::RasterPattern { alpha, .. }
+            | FillSpec::Hatch { alpha, .. } => alpha,
+        }
+    }
+}
+
+/// A decoded raster payload: its pixel dimensions and premultiplied RGBA-8
+/// bytes, ready for a tiny-skia pixmap.
+struct DecodedImage {
+    width: u32,
+    height: u32,
+    premultiplied: Vec<u8>,
+}
+
+/// A defined raster pattern: its tile size in path coordinates plus the
+/// decoded tile (or the reason it cannot be decoded, reported only when a
+/// fill references it).
+struct RasterPatternEntry {
+    tile_width: f64,
+    tile_height: f64,
+    decoded: Result<DecodedImage, String>,
+}
+
+/// The current drawing path that a [`Item::ClipFromPath`] selects: the path
+/// and the transform that takes it to pixels, captured when it was drawn.
+struct CurrentPath {
+    path: Path,
+    transform: Transform,
 }
 
 struct Renderer {
@@ -53,6 +98,13 @@ struct Renderer {
     clip: Option<Mask>,
     stack: Vec<SavedState>,
     clip_defs: HashMap<u32, PathGeometry>,
+    /// The most recent drawn path, in its own coordinates plus the transform
+    /// that takes it to pixels (`ClipFromPath` selects it as the clip).
+    current_path: Option<CurrentPath>,
+    /// Defined raster patterns, keyed by their numeric definition id.
+    raster_patterns: HashMap<u32, RasterPatternEntry>,
+    /// Defined hatch patterns, keyed by their definition id.
+    hatches: HashMap<String, HatchPatternDef>,
     /// The clip bracket of the currently open joined-run chain.
     scope_clip: Option<Mask>,
     losses: LossReport,
@@ -135,6 +187,9 @@ pub(crate) fn render(drawing: &Drawing, options: &RasterOptions) -> Result<Surfa
         clip: None,
         stack: Vec::new(),
         clip_defs: HashMap::new(),
+        current_path: None,
+        raster_patterns: HashMap::new(),
+        hatches: HashMap::new(),
         scope_clip: None,
         losses: LossReport::faithful(),
     };
@@ -220,9 +275,12 @@ impl Renderer {
                     };
                     self.clip_defs.insert(def.id, geometry.clone());
                 }
-                Item::DefineRasterPattern(_) | Item::DefineHatchPattern(_) => {
-                    // Definitions paint nothing on their own; a fill that
-                    // references one records the loss when it is used.
+                Item::DefineRasterPattern(def) => {
+                    self.raster_patterns
+                        .insert(def.id, define_raster_pattern(def));
+                }
+                Item::DefineHatchPattern(def) => {
+                    self.hatches.insert(def.id.clone(), def.clone());
                 }
                 Item::ClipRectangle(rect) => {
                     let path = geometry::rect_path(*rect);
@@ -232,10 +290,22 @@ impl Renderer {
                     self.clip = None;
                 }
                 Item::ClipFromPath => {
-                    self.loss(
-                        "clip-from-path",
-                        "ClipFromPath carries no path geometry; canvas clip left unchanged",
-                    );
+                    // The current drawing path is the most recent drawn path;
+                    // clip subsequent painting to it, intersected with the
+                    // existing clip. It keeps the transform it was drawn
+                    // under, so an enclosing group's transform is honoured
+                    // even if the group is closed afterwards.
+                    match &self.current_path {
+                        Some(current) => {
+                            let path = current.path.clone();
+                            let transform = current.transform;
+                            self.intersect_clip(Some(&path), transform);
+                        }
+                        None => self.loss(
+                            "clip-from-path",
+                            "ClipFromPath has no current drawing path; canvas clip left unchanged",
+                        ),
+                    }
                 }
                 Item::Draw(draw) => self.draw(draw),
             }
@@ -305,6 +375,13 @@ impl Renderer {
             None => canvas_scale,
         };
 
+        if let DrawBody::Image(image) = &draw.body {
+            let transform = self.run_transform(draw, run_scale);
+            let mask = self.compose_run_mask(draw, scope_clip);
+            self.paint_image(draw, image, transform, mask.as_ref());
+            return;
+        }
+
         // Resolve the body into a path in its own coordinate space.
         let mut bare_fill = None;
         let path = match &draw.body {
@@ -320,14 +397,7 @@ impl Renderer {
                 );
                 return;
             }
-            DrawBody::Image(image) => {
-                let kind = match image.raster.format {
-                    crate::RasterFormat::Png => "PNG",
-                    crate::RasterFormat::Jpeg { .. } => "JPEG",
-                };
-                self.loss("image", format!("embedded {kind} image is not rasterized"));
-                return;
-            }
+            DrawBody::Image(_) => return,
             DrawBody::BareRect(rect) => match bare_rect(rect) {
                 Some((rect_path, color)) => {
                     // BareRect attribute values are user-space text.
@@ -349,30 +419,13 @@ impl Renderer {
             return;
         };
 
-        // The run's own transform: record units -> canvas device units
-        // (run-scale correction, viewport origin), then its world transform.
-        let scale = canvas_scale / run_scale;
-        let (origin_x, origin_y) = draw
-            .origin
-            .map(|origin| {
-                (
-                    origin.x as f64 * canvas_scale,
-                    origin.y as f64 * canvas_scale,
-                )
-            })
-            .unwrap_or((0.0, 0.0));
-        let mut draw_transform = Transform::from_row(
-            scale as f32,
-            0.0,
-            0.0,
-            scale as f32,
-            origin_x as f32,
-            origin_y as f32,
-        );
-        if let Some(world) = &draw.world_transform {
-            draw_transform = draw_transform.pre_concat(matrix_transform(world));
-        }
-        let transform = self.ctm.pre_concat(draw_transform);
+        let transform = self.run_transform(draw, run_scale);
+        // Remember this run's path as the current drawing path: a following
+        // `ClipFromPath` selects it.
+        self.current_path = Some(CurrentPath {
+            path: path.clone(),
+            transform,
+        });
 
         // Resolve the paint. A drawing carries its paint either in the
         // normalized `PathPaint` (EMF projections, hand-built drawings) or
@@ -411,19 +464,72 @@ impl Renderer {
                 );
             }
             if let Some(fill) = &mut fill_spec {
-                fill.alpha = clamp_alpha(fill.alpha * run_opacity);
+                *fill.alpha_mut() = clamp_alpha(fill.alpha() * run_opacity);
             }
             if let Some(stroke) = &mut stroke_spec {
                 stroke.alpha = clamp_alpha(stroke.alpha * run_opacity);
             }
         }
         if let Some(color) = bare_fill {
-            fill_spec = Some(FillSpec { color, alpha: 1.0 });
+            fill_spec = Some(FillSpec::Solid { color, alpha: 1.0 });
             stroke_spec = None;
         }
 
         // Compose the mask for this run: the canvas clip, the joined clip
         // scope, and the run's own clip reference.
+        let mask = self.compose_run_mask(draw, scope_clip);
+
+        if let Some(fill) = fill_spec {
+            self.paint_fill(&fill, &path, transform, mask.as_ref());
+        }
+
+        if let Some(spec) = stroke_spec {
+            if let Some(stroke) = build_stroke(&spec, &mut self.losses) {
+                let mut paint = Paint::default();
+                paint.set_color(SkColor::from_rgba8(
+                    spec.color.red,
+                    spec.color.green,
+                    spec.color.blue,
+                    alpha_byte(spec.alpha),
+                ));
+                paint.anti_alias = true;
+                self.pixmap
+                    .stroke_path(&path, &paint, &stroke, transform, mask.as_ref());
+            }
+        }
+    }
+
+    /// The run's own transform: record units -> canvas device units
+    /// (run-scale correction, viewport origin), then its world transform,
+    /// composed with the current CTM.
+    fn run_transform(&self, draw: &Draw, run_scale: f64) -> Transform {
+        let scale = self.canvas_scale / run_scale;
+        let (origin_x, origin_y) = draw
+            .origin
+            .map(|origin| {
+                (
+                    origin.x as f64 * self.canvas_scale,
+                    origin.y as f64 * self.canvas_scale,
+                )
+            })
+            .unwrap_or((0.0, 0.0));
+        let mut draw_transform = Transform::from_row(
+            scale as f32,
+            0.0,
+            0.0,
+            scale as f32,
+            origin_x as f32,
+            origin_y as f32,
+        );
+        if let Some(world) = &draw.world_transform {
+            draw_transform = draw_transform.pre_concat(matrix_transform(world));
+        }
+        self.ctm.pre_concat(draw_transform)
+    }
+
+    /// Composes the mask for a run: the canvas clip, the joined clip scope,
+    /// and the run's own clip reference.
+    fn compose_run_mask(&mut self, draw: &Draw, scope_clip: Option<Mask>) -> Option<Mask> {
         let mut mask = self.clip.clone();
         if let Some(scope) = scope_clip {
             mask = combine_masks(mask, scope);
@@ -441,34 +547,493 @@ impl Renderer {
                 ),
             }
         }
+        mask
+    }
 
-        if let Some(fill) = fill_spec {
-            let mut paint = Paint::default();
-            paint.set_color(SkColor::from_rgba8(
-                fill.color.red,
-                fill.color.green,
-                fill.color.blue,
-                alpha_byte(fill.alpha),
-            ));
-            paint.anti_alias = true;
-            self.pixmap
-                .fill_path(&path, &paint, FillRule::Winding, transform, mask.as_ref());
-        }
-
-        if let Some(spec) = stroke_spec {
-            if let Some(stroke) = build_stroke(&spec, &mut self.losses) {
+    /// Paints a resolved fill: a solid colour, a tiled raster pattern, or a
+    /// hatched pattern, all through the run's clip mask.
+    fn paint_fill(
+        &mut self,
+        fill: &FillSpec,
+        path: &Path,
+        transform: Transform,
+        mask: Option<&Mask>,
+    ) {
+        match fill {
+            FillSpec::Solid { color, alpha } => {
                 let mut paint = Paint::default();
                 paint.set_color(SkColor::from_rgba8(
-                    spec.color.red,
-                    spec.color.green,
-                    spec.color.blue,
-                    alpha_byte(spec.alpha),
+                    color.red,
+                    color.green,
+                    color.blue,
+                    alpha_byte(*alpha),
                 ));
                 paint.anti_alias = true;
                 self.pixmap
-                    .stroke_path(&path, &paint, &stroke, transform, mask.as_ref());
+                    .fill_path(path, &paint, FillRule::Winding, transform, mask);
+            }
+            FillSpec::RasterPattern { id, alpha } => {
+                self.paint_raster_pattern(id, *alpha, path, transform, mask);
+            }
+            FillSpec::Hatch { id, alpha } => {
+                self.paint_hatch(id, *alpha, path, transform, mask);
             }
         }
+    }
+
+    /// Resolves a pattern reference string against the defined raster
+    /// patterns: first as a plain numeric id, then by the first embedded
+    /// digit run (`img-<id>-ref`, `cgm-pattern-<id>`).
+    fn raster_pattern_id(&self, reference: &str) -> Option<u32> {
+        if let Ok(id) = reference.trim().parse::<u32>() {
+            if self.raster_patterns.contains_key(&id) {
+                return Some(id);
+            }
+        }
+        for run in reference.split(|c: char| !c.is_ascii_digit()) {
+            if run.is_empty() {
+                continue;
+            }
+            if let Ok(id) = run.parse::<u32>() {
+                if self.raster_patterns.contains_key(&id) {
+                    return Some(id);
+                }
+            }
+        }
+        None
+    }
+
+    /// Paints a fill through a defined raster pattern: the decoded tile is
+    /// repeated in the path's coordinate space, with the tile grid anchored
+    /// at the path's bounding-box origin, and transformed to pixels by the
+    /// run's transform (the shader is nearest-neighbour and unbounded
+    /// repetition).
+    fn paint_raster_pattern(
+        &mut self,
+        reference: &str,
+        alpha: f32,
+        path: &Path,
+        transform: Transform,
+        mask: Option<&Mask>,
+    ) {
+        let Some(id) = self.raster_pattern_id(reference) else {
+            self.loss(
+                "pattern-fill",
+                format!("pattern fill {reference:?} has no raster pattern definition"),
+            );
+            return;
+        };
+        let failure = self
+            .raster_patterns
+            .get(&id)
+            .and_then(|entry| entry.decoded.as_ref().err().cloned());
+        if let Some(message) = failure {
+            self.loss(
+                "pattern-fill",
+                format!("pattern fill {reference:?} is not renderable: {message}"),
+            );
+            return;
+        }
+        let (tile_width, tile_height, pixmap) = {
+            let Some(entry) = self.raster_patterns.get(&id) else {
+                return;
+            };
+            let Ok(decoded) = &entry.decoded else {
+                return;
+            };
+            let Some(size) = IntSize::from_wh(decoded.width, decoded.height) else {
+                return;
+            };
+            let Some(pixmap) = Pixmap::from_vec(decoded.premultiplied.clone(), size) else {
+                return;
+            };
+            (entry.tile_width, entry.tile_height, pixmap)
+        };
+        let bounds = path.bounds();
+        // tiny-skia concatenates the fill's path transform onto the shader
+        // transform when it is not the identity, so the shader transform is
+        // expressed in the path's own coordinates: tile source pixel ->
+        // path coordinate (translated to the bounds origin). For an identity
+        // fill transform this is also the pixel mapping.
+        let pattern_transform = Transform::from_translate(bounds.left(), bounds.top()).pre_concat(
+            Transform::from_scale(
+                (tile_width / f64::from(pixmap.width())) as f32,
+                (tile_height / f64::from(pixmap.height())) as f32,
+            ),
+        );
+        let paint = Paint {
+            shader: Pattern::new(
+                pixmap.as_ref(),
+                SpreadMode::Repeat,
+                FilterQuality::Nearest,
+                clamp_alpha(alpha),
+                pattern_transform,
+            ),
+            anti_alias: true,
+            ..Paint::default()
+        };
+        self.pixmap
+            .fill_path(path, &paint, FillRule::Winding, transform, mask);
+    }
+
+    /// Paints a fill through a defined hatch pattern: the optional
+    /// background fills the path, and the hatch lines are stroked within the
+    /// path's shape mask.
+    fn paint_hatch(
+        &mut self,
+        reference: &str,
+        alpha: f32,
+        path: &Path,
+        transform: Transform,
+        mask: Option<&Mask>,
+    ) {
+        let Some(def) = self.hatches.get(reference).cloned() else {
+            self.loss(
+                "hatch-fill",
+                format!("hatch fill {reference:?} has no hatch pattern definition"),
+            );
+            return;
+        };
+        let alpha = clamp_alpha(alpha);
+        if let Some(background) = def.background {
+            let mut paint = Paint::default();
+            paint.set_color(SkColor::from_rgba8(
+                background.red,
+                background.green,
+                background.blue,
+                alpha_byte(alpha),
+            ));
+            paint.anti_alias = true;
+            self.pixmap
+                .fill_path(path, &paint, FillRule::Winding, transform, mask);
+        }
+        let Some(lines) = hatch_lines(def.style, path.bounds()) else {
+            return;
+        };
+        // The hatch lines are stroked, so clip them to the shape itself (in
+        // addition to the run's clip mask).
+        let shape_mask = self.clip_mask(Some(path), transform);
+        let line_mask = combine_masks(mask.cloned(), shape_mask);
+        let mut paint = Paint::default();
+        paint.set_color(SkColor::from_rgba8(
+            def.foreground.red,
+            def.foreground.green,
+            def.foreground.blue,
+            alpha_byte(alpha),
+        ));
+        paint.anti_alias = true;
+        let stroke = SkStroke {
+            width: HATCH_LINE_WIDTH as f32,
+            miter_limit: 4.0,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Miter,
+            dash: None,
+        };
+        self.pixmap
+            .stroke_path(&lines, &paint, &stroke, transform, line_mask.as_ref());
+    }
+
+    /// Decodes and composites an embedded image into its placement rectangle.
+    fn paint_image(
+        &mut self,
+        draw: &Draw,
+        image: &ImageDraw,
+        transform: Transform,
+        mask: Option<&Mask>,
+    ) {
+        let kind = match image.raster.format {
+            RasterFormat::Png => "PNG",
+            RasterFormat::Jpeg { .. } => "JPEG",
+        };
+        let _ = draw;
+        let decoded = match decode_raster(&image.raster) {
+            Ok(decoded) => decoded,
+            Err(message) => {
+                self.loss(
+                    "image",
+                    format!("embedded {kind} image could not be decoded: {message}"),
+                );
+                return;
+            }
+        };
+        let (mut x, mut y, mut width, mut height) = image_rect(&image.arrangement);
+        if ![x, y, width, height].iter().all(|value| value.is_finite()) {
+            self.loss("image", "embedded image placement is not finite");
+            return;
+        }
+        if width < 0.0 {
+            x += width;
+            width = -width;
+        }
+        if height < 0.0 {
+            y += height;
+            height = -height;
+        }
+        if width <= 0.0 || height <= 0.0 {
+            // Degenerate placement renders nothing.
+            return;
+        }
+        let Some(rect_path) = geometry::rect_path_f64(x, y, x + width, y + height) else {
+            return;
+        };
+        let image_width = f64::from(decoded.width);
+        let image_height = f64::from(decoded.height);
+        let Some(size) = IntSize::from_wh(decoded.width, decoded.height) else {
+            return;
+        };
+        let Some(pixmap) = Pixmap::from_vec(decoded.premultiplied, size) else {
+            return;
+        };
+        #[cfg(feature = "gradients")]
+        let opacity = clamp_alpha(draw.paint.opacity);
+        #[cfg(not(feature = "gradients"))]
+        let opacity = 1.0_f32;
+        // As with raster patterns, the shader transform is in the path's
+        // own coordinates (tiny-skia concatenates the path transform).
+        let pattern_transform = Transform::from_translate(x as f32, y as f32).pre_concat(
+            Transform::from_scale((width / image_width) as f32, (height / image_height) as f32),
+        );
+        let paint = Paint {
+            shader: Pattern::new(
+                pixmap.as_ref(),
+                SpreadMode::Pad,
+                FilterQuality::Nearest,
+                opacity,
+                pattern_transform,
+            ),
+            anti_alias: true,
+            ..Paint::default()
+        };
+        self.pixmap
+            .fill_path(&rect_path, &paint, FillRule::Winding, transform, mask);
+    }
+}
+
+/// The hatch tile's side length in path coordinates: the GDI hatch brush's
+/// 8x8 cell (the reference hatch families are the six HS_* styles).
+const HATCH_TILE: f64 = 8.0;
+
+/// The hatch line width in path coordinates.
+const HATCH_LINE_WIDTH: f64 = 1.0;
+
+/// Builds the hatch line path for a hatch style within `bounds`. Lines are
+/// laid on an 8-unit tile grid anchored at the bounds' top-left corner; a
+/// one-unit stroke centred half a unit into the tile covers whole pixels on
+/// the axis-aligned styles. Diagonal lines follow the GDI hatch orientation:
+/// `ForwardDiagonal` runs downward left-to-right, `BackDiagonal` upward
+/// left-to-right.
+fn hatch_lines(style: HatchStyle, bounds: tiny_skia::Rect) -> Option<Path> {
+    let left = f64::from(bounds.left());
+    let top = f64::from(bounds.top());
+    let right = f64::from(bounds.right());
+    let bottom = f64::from(bounds.bottom());
+    if !(right > left && bottom > top) {
+        return None;
+    }
+    let mut builder = PathBuilder::new();
+    let mut emitted = false;
+    let mut add_line = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        if (x1 - x0).abs() > 1e-9 || (y1 - y0).abs() > 1e-9 {
+            builder.move_to(x0 as f32, y0 as f32);
+            builder.line_to(x1 as f32, y1 as f32);
+            emitted = true;
+        }
+    };
+    let margin = HATCH_TILE;
+    let horizontal = matches!(style, HatchStyle::Horizontal | HatchStyle::Cross);
+    let vertical = matches!(style, HatchStyle::Vertical | HatchStyle::Cross);
+    let forward = matches!(
+        style,
+        HatchStyle::ForwardDiagonal | HatchStyle::DiagonalCross
+    );
+    let back = matches!(style, HatchStyle::BackDiagonal | HatchStyle::DiagonalCross);
+    if horizontal {
+        let mut y = top + 0.5;
+        while y < bottom {
+            add_line(left - margin, y, right + margin, y);
+            y += HATCH_TILE;
+        }
+    }
+    if vertical {
+        let mut x = left + 0.5;
+        while x < right {
+            add_line(x, top - margin, x, bottom + margin);
+            x += HATCH_TILE;
+        }
+    }
+    if forward {
+        // y - x = c, with c = (top - left) + 8k.
+        let base = top - left;
+        let k_min = (((top - right - base) / HATCH_TILE).floor() as i64) - 1;
+        let k_max = (((bottom - left - base) / HATCH_TILE).ceil() as i64) + 1;
+        for k in k_min..=k_max {
+            let c = base + HATCH_TILE * k as f64;
+            let x0 = left.max(top - c);
+            let x1 = right.min(bottom - c);
+            if x1 > x0 {
+                add_line(x0, x0 + c, x1, x1 + c);
+            }
+        }
+    }
+    if back {
+        // y + x = c, with c = (left + top) + 8k.
+        let base = left + top;
+        let k_min = (((left + top - base) / HATCH_TILE).floor() as i64) - 1;
+        let k_max = (((right + bottom - base) / HATCH_TILE).ceil() as i64) + 1;
+        for k in k_min..=k_max {
+            let c = base + HATCH_TILE * k as f64;
+            let x0 = left.max(c - bottom);
+            let x1 = right.min(c - top);
+            if x1 > x0 {
+                add_line(x0, c - x0, x1, c - x1);
+            }
+        }
+    }
+    if !emitted {
+        return None;
+    }
+    builder.finish()
+}
+
+/// Pre-decodes a raster pattern definition: its tile size is the declared
+/// pixel extent, and its tile image is decoded once here so a fill using it
+/// does not repeat the work.
+fn define_raster_pattern(def: &RasterPatternDef) -> RasterPatternEntry {
+    if def.width <= 0 || def.height <= 0 {
+        return RasterPatternEntry {
+            tile_width: 0.0,
+            tile_height: 0.0,
+            decoded: Err(format!(
+                "tile dimensions {}x{} are not positive",
+                def.width, def.height
+            )),
+        };
+    }
+    RasterPatternEntry {
+        tile_width: def.width as f64,
+        tile_height: def.height as f64,
+        decoded: decode_raster(&def.raster),
+    }
+}
+
+/// Decodes a [`Raster`] payload into premultiplied RGBA-8 pixels.
+fn decode_raster(raster: &Raster) -> Result<DecodedImage, String> {
+    let (width, height, rgba) = match &raster.format {
+        RasterFormat::Png => decode_png(&raster.payload)?,
+        RasterFormat::Jpeg { .. } => decode_jpeg(&raster.payload)?,
+    };
+    Ok(DecodedImage {
+        width,
+        height,
+        premultiplied: premultiply(&rgba),
+    })
+}
+
+fn decode_png(payload: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let png = eikopixel_png::Png::decode(payload)
+        .map_err(|error| format!("PNG decode failed: {error}"))?;
+    let surface = eikopixel_png::surface::surface(&png)
+        .map_err(|error| format!("PNG pixel decode failed: {error}"))?;
+    Ok((surface.width, surface.height, surface.rgba))
+}
+
+fn decode_jpeg(payload: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    use zune_jpeg::zune_core::bytestream::ZCursor;
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+
+    let mut decoder = zune_jpeg::JpegDecoder::new(ZCursor::new(payload));
+    let options = decoder.options().jpeg_set_out_colorspace(ColorSpace::RGB);
+    decoder.set_options(options);
+    let pixels = decoder
+        .decode()
+        .map_err(|error| format!("JPEG decode failed: {error}"))?;
+    let (width, height) = decoder
+        .dimensions()
+        .ok_or_else(|| "JPEG carries no dimensions".to_string())?;
+    let width = u32::try_from(width).map_err(|_| "JPEG width does not fit u32".to_string())?;
+    let height = u32::try_from(height).map_err(|_| "JPEG height does not fit u32".to_string())?;
+    let channels = match decoder.output_colorspace() {
+        Some(ColorSpace::RGB) => 3,
+        Some(ColorSpace::RGBA) => 4,
+        Some(ColorSpace::Luma) => 1,
+        other => return Err(format!("JPEG output colours {other:?} are not supported")),
+    };
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|count| count.checked_mul(channels))
+        .ok_or_else(|| "JPEG pixel count overflows".to_string())?;
+    if pixels.len() != expected {
+        return Err(format!(
+            "JPEG decoded {} bytes, expected {expected}",
+            pixels.len()
+        ));
+    }
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    match channels {
+        4 => rgba = pixels,
+        3 => {
+            for pixel in pixels.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            }
+        }
+        _ => {
+            for value in pixels {
+                rgba.extend_from_slice(&[value, value, value, 255]);
+            }
+        }
+    }
+    Ok((width, height, rgba))
+}
+
+/// Converts straight-alpha RGBA-8 pixel bytes to tiny-skia's premultiplied
+/// layout.
+fn premultiply(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len());
+    for pixel in rgba.as_chunks::<4>().0 {
+        let alpha = u32::from(pixel[3]);
+        let channel = |value: u8| -> u8 { ((u32::from(value) * alpha + 127) / 255) as u8 };
+        out.extend_from_slice(&[
+            channel(pixel[0]),
+            channel(pixel[1]),
+            channel(pixel[2]),
+            pixel[3],
+        ]);
+    }
+    out
+}
+
+/// The placement rectangle of an embedded image arrangement, in the draw's
+/// coordinate space (negative extents are normalised by the painter).
+fn image_rect(arrangement: &ImageArrangement) -> (f64, f64, f64, f64) {
+    match arrangement {
+        ImageArrangement::Calibrated {
+            width,
+            height,
+            x,
+            y,
+        } => (*x, *y, *width, *height),
+        ImageArrangement::Placed {
+            x,
+            y,
+            width,
+            height,
+        } => (*x, *y, *width, *height),
+        ImageArrangement::BodyBounds {
+            x,
+            y,
+            width,
+            height,
+        } => (*x as f64, *y, *width as f64, *height as f64),
+        ImageArrangement::Device {
+            destination,
+            extent,
+            ..
+        } => (
+            destination.x as f64,
+            destination.y as f64,
+            extent.x as f64,
+            extent.y as f64,
+        ),
     }
 }
 
@@ -493,13 +1058,13 @@ fn resolve_model_paint(
     run_scale: f64,
     losses: &mut LossReport,
 ) -> (Option<FillSpec>, Option<StrokeSpec>) {
-    let mut fill_color = None;
+    let mut fill_spec = None;
     if fill_enabled {
         if let Some(fill) = &paint.fill {
             match &fill.style {
                 FillStyle::None => {}
                 FillStyle::Solid { color } => {
-                    fill_color = Some(FillSpec {
+                    fill_spec = Some(FillSpec::Solid {
                         color: *color,
                         alpha: clamp_alpha(fill_opacity(fill)),
                     });
@@ -509,13 +1074,16 @@ fn resolve_model_paint(
                     losses.push("gradient-fill", "gradient fill is not rasterized");
                 }
                 FillStyle::PatternRef { id } => {
-                    losses.push(
-                        "pattern-fill",
-                        format!("pattern fill {id:?} is not rasterized"),
-                    );
+                    fill_spec = Some(FillSpec::RasterPattern {
+                        id: id.clone(),
+                        alpha: clamp_alpha(fill_opacity(fill)),
+                    });
                 }
                 FillStyle::HatchRef { id } => {
-                    losses.push("hatch-fill", format!("hatch fill {id:?} is not rasterized"));
+                    fill_spec = Some(FillSpec::Hatch {
+                        id: id.clone(),
+                        alpha: clamp_alpha(fill_opacity(fill)),
+                    });
                 }
             }
         }
@@ -525,11 +1093,11 @@ fn resolve_model_paint(
     match &paint.stroke {
         None => {
             if paint.stroke_from_fill {
-                match &fill_color {
-                    Some(fill) => {
+                match &fill_spec {
+                    Some(FillSpec::Solid { color, alpha }) => {
                         stroke = Some(StrokeSpec {
-                            color: fill.color,
-                            alpha: fill.alpha,
+                            color: *color,
+                            alpha: *alpha,
                             width: run_scale,
                             dash: None,
                             cap: LineCap::Butt,
@@ -537,7 +1105,7 @@ fn resolve_model_paint(
                             miter_limit: 4.0,
                         });
                     }
-                    None => losses.push(
+                    _ => losses.push(
                         "stroke-from-fill",
                         "stroke_from_fill is set without a solid fill colour",
                     ),
@@ -611,7 +1179,7 @@ fn resolve_model_paint(
             }
         }
     }
-    (fill_color, stroke)
+    (fill_spec, stroke)
 }
 
 /// GDI pen-style dash patterns (the reference renderer's lengths per pen
@@ -634,13 +1202,13 @@ fn resolve_device_paint(
     canvas_scale: f64,
     losses: &mut LossReport,
 ) -> (Option<FillSpec>, Option<StrokeSpec>) {
-    let mut fill_color = None;
+    let mut fill_spec = None;
     if fill_enabled {
         match &paint.brush {
             None => {}
             Some(DeviceBrush::Solid { style, color }) => match *style {
                 0 => {
-                    fill_color = Some(FillSpec {
+                    fill_spec = Some(FillSpec::Solid {
                         color: *color,
                         alpha: 1.0,
                     });
@@ -652,21 +1220,21 @@ fn resolve_device_paint(
                 ),
             },
             Some(DeviceBrush::Pattern { id }) => {
-                losses.push(
-                    "pattern-fill",
-                    format!("pattern brush {id:?} is not rasterized"),
-                );
+                fill_spec = Some(FillSpec::RasterPattern {
+                    id: id.clone(),
+                    alpha: 1.0,
+                });
             }
         }
     }
 
     let Some(pen) = &paint.pen else {
-        return (fill_color, None);
+        return (fill_spec, None);
     };
     let base_style = pen.style & 0x0F;
     if base_style == 5 {
         // PS_NULL
-        return (fill_color, None);
+        return (fill_spec, None);
     }
     if base_style == 6 || base_style == 7 {
         losses.push(
@@ -688,7 +1256,7 @@ fn resolve_device_paint(
         (1.0, if stored > 0.0 { stored } else { 1.0 })
     };
     if !width_user.is_finite() || width_user <= 0.0 {
-        return (fill_color, None);
+        return (fill_spec, None);
     }
     let cap = match pen.style & 0x0300 {
         0x0200 => LineCap::Butt,
@@ -714,7 +1282,7 @@ fn resolve_device_paint(
         .filter(|limit| limit.is_finite() && *limit >= 1.0 && *limit <= 1000.0)
         .unwrap_or(10.0);
     (
-        fill_color,
+        fill_spec,
         Some(StrokeSpec {
             color: pen.color,
             alpha: 1.0,
