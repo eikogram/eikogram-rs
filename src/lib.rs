@@ -57,7 +57,10 @@
 //!
 //! The optional `raster` feature carries the eikogram -> eikopixel
 //! projection: [`raster::rasterize`] turns a [`Drawing`] into an
-//! `eikopixel::Surface`. The feature is off by default so model-only
+//! `eikopixel::Surface`. With the `gradients` feature also enabled, linear
+//! and radial gradient fills are rasterized (in `UserSpaceOnUse` or
+//! `ObjectBoundingBox` units, with optional gradient transforms, focal
+//! circles, and spread modes). The feature is off by default so model-only
 //! consumers keep the crate's zero-dependency footprint.
 //!
 //! The optional `tracing` feature carries the inverse projection
