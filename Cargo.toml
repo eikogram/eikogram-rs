@@ -11,8 +11,14 @@ description = "The Eikogram Drawing Model: the format-neutral vector drawing sup
 # zero-dependency footprint and the 0.1.x paint vocabulary.
 default = []
 # The rasterization lane: the eikogram -> eikopixel projection (the Drawing
-# rasterizer in `eikogram::raster`).
-raster = ["dep:eikopixel", "dep:tiny-skia"]
+# rasterizer in `eikogram::raster`). PNG and JPEG raster payloads are decoded
+# through the eikopixel PNG model and a portable pure-Rust JPEG decoder.
+raster = [
+    "dep:eikopixel",
+    "dep:eikopixel-png",
+    "dep:tiny-skia",
+    "dep:zune-jpeg",
+]
 # The tracing lane: the eikopixel -> eikogram projection (the raster tracing
 # in `eikogram::tracing`, claricle/claricle#148). Depends only on eikopixel.
 tracing = ["dep:eikopixel"]
@@ -31,6 +37,8 @@ diagnostics = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 eikopixel = { version = "0.1.0", optional = true }
+eikopixel-png = { version = "0.2", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"], optional = true }
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"], optional = true }

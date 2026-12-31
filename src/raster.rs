@@ -93,20 +93,34 @@ impl RasterOptions {
 /// * **paint** — solid fills and strokes, stroke widths (all [`crate::Width`]
 ///   forms), caps, joins, miter limits, and dash arrays, from either the
 ///   normalized [`crate::PathPaint`] or the resolved [`crate::DevicePaint`];
+/// * **pattern fills** — raster patterns ([`crate::Item::DefineRasterPattern`])
+///   are decoded (PNG and JPEG) and tiled in the path's coordinate space
+///   with the tile grid anchored at the path's bounding-box origin; hatch
+///   patterns ([`crate::Item::DefineHatchPattern`]) are lowered to geometric
+///   lines on the GDI 8-unit hatch tile with 1-unit strokes (`ForwardDiagonal`
+///   runs downward left-to-right, `BackDiagonal` upward left-to-right) and
+///   their optional background colour;
+/// * **embedded images** — a [`crate::DrawBody::Image`] payload is decoded
+///   and composited into its arrangement rectangle (all four
+///   [`crate::ImageArrangement`] families; negative extents are normalised)
+///   with nearest-neighbour sampling, honouring transforms and clips;
 /// * **state** — transform groups, state push/pop, the canvas preamble
 ///   anchor, the canvas device-scale mapping, run-local origins and finer
 ///   device-scale overrides, run world transforms;
 /// * **clipping** — clip rectangles, clip definitions referenced by paint,
-///   per-run clip brackets (including the joined-bracket chain), and clip
-///   resets;
+///   per-run clip brackets (including the joined-bracket chain), clip resets,
+///   and `ClipFromPath` (which clips to the most recent drawn path, keeping
+///   the transform it was drawn under, and intersects any existing clip);
 /// * **provenance rectangles** — bare rects with parseable numeric and hex
 ///   colour attributes.
 ///
 /// Anything the drawing carries that is not representable is recorded in the
-/// returned [`LossReport`] rather than silently dropped — text runs, embedded
-/// images, pattern and hatch fills, and a `ClipFromPath` with no carried
-/// geometry. Per the eikogram projection contract, a non-empty report is
-/// answered as `Err` (faithful or loud).
+/// returned [`LossReport`] rather than silently dropped — text runs, gradient
+/// fills, pattern or hatch references with no matching definition (or an
+/// undecodable pattern payload), embedded images whose payload cannot be
+/// decoded, and a `ClipFromPath` with no current drawing path. Per the
+/// eikogram projection contract, a non-empty report is answered as `Err`
+/// (faithful or loud).
 ///
 /// # Errors
 ///
