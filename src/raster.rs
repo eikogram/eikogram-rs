@@ -16,6 +16,8 @@ mod geometry;
 #[cfg(all(feature = "raster", feature = "gradients"))]
 mod gradient;
 #[cfg(feature = "raster")]
+mod text;
+#[cfg(feature = "raster")]
 mod walk;
 
 #[cfg(feature = "raster")]
@@ -41,7 +43,7 @@ pub struct Raster {
 
 /// Options for rasterizing an Eikogram drawing.
 #[cfg(feature = "raster")]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RasterOptions {
     /// Output pixels per drawing unit (canvas user unit). Must be finite and
     /// positive.
@@ -49,6 +51,11 @@ pub struct RasterOptions {
     /// Optional background colour as straight-alpha RGBA; `None` leaves the
     /// surface transparent.
     pub background: Option<[u8; 4]>,
+    /// Font blobs (TTF/OTF/TTC bytes) available to text runs. Empty by
+    /// default: a drawing carrying text then records the `text` loss. When
+    /// supplied, a run selects its face by family name (see
+    /// [`RasterOptions::with_font`]).
+    pub fonts: Vec<Vec<u8>>,
 }
 
 #[cfg(feature = "raster")]
@@ -57,6 +64,7 @@ impl Default for RasterOptions {
         RasterOptions {
             scale: 1.0,
             background: None,
+            fonts: Vec::new(),
         }
     }
 }
@@ -64,12 +72,13 @@ impl Default for RasterOptions {
 #[cfg(feature = "raster")]
 impl RasterOptions {
     /// Options at the given pixels-per-drawing-unit scale with a transparent
-    /// background.
+    /// background and no supplied fonts.
     #[must_use]
     pub fn new(scale: f64) -> Self {
         RasterOptions {
             scale,
             background: None,
+            fonts: Vec::new(),
         }
     }
 
@@ -77,6 +86,32 @@ impl RasterOptions {
     #[must_use]
     pub fn with_background(mut self, background: [u8; 4]) -> Self {
         self.background = Some(background);
+        self
+    }
+
+    /// Appends one supplied font (TTF, OTF, or TTC bytes) to the font set.
+    ///
+    /// Supplying fonts enables text run rasterization: shape with rustybuzz,
+    /// extract outlines with skrifa, and paint them with the run colour.
+    /// Without any supplied font, text runs keep their `text` loss.
+    #[must_use]
+    pub fn with_font(mut self, font: impl AsRef<[u8]>) -> Self {
+        self.fonts.push(font.as_ref().to_vec());
+        self
+    }
+
+    /// Replaces the supplied font set with the given font blobs (TTF, OTF,
+    /// or TTC bytes).
+    #[must_use]
+    pub fn with_fonts<I, F>(mut self, fonts: I) -> Self
+    where
+        I: IntoIterator<Item = F>,
+        F: AsRef<[u8]>,
+    {
+        self.fonts = fonts
+            .into_iter()
+            .map(|font| font.as_ref().to_vec())
+            .collect();
         self
     }
 }
@@ -112,6 +147,21 @@ impl RasterOptions {
 ///   and composited into its arrangement rectangle (all four
 ///   [`crate::ImageArrangement`] families; negative extents are normalised)
 ///   with nearest-neighbour sampling, honouring transforms and clips;
+/// * **text runs** — when the caller supplies fonts in
+///   [`RasterOptions::fonts`], a [`crate::DrawBody::Text`] run selects its
+///   face by family/weight/italic from the fonts' name tables, is shaped
+///   with rustybuzz, outlined with skrifa, and painted with the run colour.
+///   Placement follows the model's serializer semantics: `AtY` puts the
+///   baseline at `y` and `Raised` at `y + 0.9 * font_height`; `Start` /
+///   `Middle` / `End` anchor the total shaped advance at `x`; the
+///   whole-degree rotation turns the run about its anchor point
+///   (`(x, baseline_y)`, clockwise-positive in the y-down output space).
+///   Underline and strikeout are drawn as filled rectangles spanning the
+///   advance from the font's `post`/`OS/2` decoration metrics (with
+///   documented fallbacks). Transforms, clips, masks, and state apply as for
+///   any other draw; fill opacity and run opacity scale the text alpha
+///   under the `gradients` feature. With no supplied fonts a text run keeps
+///   the `text` loss;
 /// * **state** — transform groups, state push/pop, the canvas preamble
 ///   anchor, the canvas device-scale mapping, run-local origins and finer
 ///   device-scale overrides, run world transforms;
@@ -123,12 +173,19 @@ impl RasterOptions {
 ///   colour attributes.
 ///
 /// Anything the drawing carries that is not representable is recorded in the
-/// returned [`LossReport`] rather than silently dropped — text runs, gradient
-/// fills with no colour stops or invalid/non-finite geometry or a
-/// non-invertible transform, pattern or hatch references with no matching
-/// definition (or an undecodable pattern payload), embedded images whose
-/// payload cannot be decoded, and a `ClipFromPath` with no current drawing
-/// path. Per the eikogram projection contract, a non-empty report is answered
+/// returned [`LossReport`] rather than silently dropped — text runs without
+/// supplied fonts, gradient fills with no colour stops or invalid/non-finite
+/// geometry or a non-invertible transform, pattern or hatch references with
+/// no matching definition (or an undecodable pattern payload), embedded
+/// images whose payload cannot be decoded, and a `ClipFromPath` with no
+/// current drawing path. Text rasterization adds its own codes: `text` (the
+/// run has no usable font or an invalid placement), `text-font-invalid` (a
+/// supplied font blob could not be parsed), `text-font-substituted` (the
+/// requested family is not supplied; the first usable face was used),
+/// `text-missing-glyph` (the selected font has no glyph for a character),
+/// `text-layout-unsupported` (a non-left-to-right or vertical run), and
+/// `text-outline-unavailable` (a shaped glyph has no usable vector outline).
+/// Per the eikogram projection contract, a non-empty report is answered
 /// as `Err` (faithful or loud).
 ///
 /// # Errors
@@ -136,7 +193,8 @@ impl RasterOptions {
 /// Returns a [`LossReport`] when the options or canvas cannot produce a
 /// surface (`invalid-options`, `invalid-canvas`), or when any item in the
 /// drawing cannot be represented faithfully (one entry per loss, e.g. `text`,
-/// `image`, `pattern-fill`, `hatch-fill`, `gradient-fill`, `clip-from-path`).
+/// `text-font-invalid`, `image`, `pattern-fill`, `hatch-fill`,
+/// `gradient-fill`, `clip-from-path`).
 #[cfg(feature = "raster")]
 pub fn rasterize(drawing: &Drawing, options: &RasterOptions) -> Result<Surface, LossReport> {
     walk::render(drawing, options)

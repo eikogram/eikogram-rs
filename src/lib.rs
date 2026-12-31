@@ -60,8 +60,11 @@
 //! `eikopixel::Surface`. With the `gradients` feature also enabled, linear
 //! and radial gradient fills are rasterized (in `UserSpaceOnUse` or
 //! `ObjectBoundingBox` units, with optional gradient transforms, focal
-//! circles, and spread modes). The feature is off by default so model-only
-//! consumers keep the crate's zero-dependency footprint.
+//! circles, and spread modes). When the caller supplies fonts in
+//! [`RasterOptions::fonts`], text runs are shaped with rustybuzz, outlined
+//! with skrifa, and painted with the run colour. The feature is off by
+//! default so model-only consumers keep the crate's zero-dependency
+//! footprint.
 //!
 //! The optional `tracing` feature carries the inverse projection
 //! (claricle/claricle#148): [`tracing::trace`] turns an `eikopixel::Surface`
