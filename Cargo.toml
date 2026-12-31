@@ -13,6 +13,9 @@ default = []
 # The rasterization lane: the eikogram -> eikopixel projection (the Drawing
 # rasterizer in `eikogram::raster`).
 raster = ["dep:eikopixel", "dep:tiny-skia"]
+# The tracing lane: the eikopixel -> eikogram projection (the raster tracing
+# in `eikogram::tracing`, claricle/claricle#148). Depends only on eikopixel.
+tracing = ["dep:eikopixel"]
 # The gradient/alpha paint vocabulary (eikogram/eikogram-svg-ruby#178): the
 # `Gradient*` types, `FillStyle::Gradient`, and the opacity fields on
 # `Fill`, `Stroke::Solid`, and `PathPaint`. Off by default because the

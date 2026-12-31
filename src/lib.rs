@@ -60,6 +60,13 @@
 //! `eikopixel::Surface`. The feature is off by default so model-only
 //! consumers keep the crate's zero-dependency footprint.
 //!
+//! The optional `tracing` feature carries the inverse projection
+//! (claricle/claricle#148): [`tracing::trace`] turns an `eikopixel::Surface`
+//! into a [`Drawing`] by colour-region extraction, boundary tracing, and
+//! polygon simplification, reporting what pixels cannot represent in a
+//! [`LossReport`]. The feature depends only on `eikopixel` and is off by
+//! default.
+//!
 //! The optional `gradients` feature carries the gradient/alpha paint
 //! vocabulary: the `Gradient*` types, `FillStyle::Gradient`, and the
 //! opacity fields on [`Fill`], [`Stroke`], and [`PathPaint`]. It is
@@ -89,6 +96,8 @@ pub mod paint;
 pub mod projection;
 pub mod raster;
 pub mod text;
+#[cfg(feature = "tracing")]
+pub mod tracing;
 
 pub use drawing::{
     ArcForm, ArcKind, BareRect, Canvas, ClipDef, ClipShape, DevicePoint, DeviceRect, Draw,
@@ -109,3 +118,5 @@ pub use projection::{FromDrawing, LossEntry, LossReport, ToDrawing};
 pub use raster::{rasterize, RasterOptions};
 pub use raster::{Raster, RasterFormat};
 pub use text::{BaselineMode, TextAnchor, TextDraw, TextNative, TextRun};
+#[cfg(feature = "tracing")]
+pub use tracing::{trace, FromSurface, TracingError, TracingOptions};
