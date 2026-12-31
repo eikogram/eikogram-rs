@@ -17,6 +17,7 @@ use tiny_skia::{
 };
 
 use super::geometry;
+use super::text::TextEngine;
 use super::RasterOptions;
 
 /// A saved canvas state (transform and clip).
@@ -106,7 +107,7 @@ struct CurrentPath {
     transform: Transform,
 }
 
-struct Renderer {
+struct Renderer<'a> {
     pixmap: Pixmap,
     width: u32,
     height: u32,
@@ -127,6 +128,8 @@ struct Renderer {
     hatches: HashMap<String, HatchPatternDef>,
     /// The clip bracket of the currently open joined-run chain.
     scope_clip: Option<Mask>,
+    /// The supplied fonts, parsed for face selection.
+    text: TextEngine<'a>,
     losses: LossReport,
 }
 
@@ -198,6 +201,8 @@ pub(crate) fn render(drawing: &Drawing, options: &RasterOptions) -> Result<Surfa
         (canvas.preamble.tx * canvas_scale) as f32,
         (canvas.preamble.ty * canvas_scale) as f32,
     );
+    let mut losses = LossReport::faithful();
+    let text = TextEngine::new(options, &mut losses);
     let mut renderer = Renderer {
         pixmap,
         width,
@@ -211,7 +216,8 @@ pub(crate) fn render(drawing: &Drawing, options: &RasterOptions) -> Result<Surfa
         raster_patterns: HashMap::new(),
         hatches: HashMap::new(),
         scope_clip: None,
-        losses: LossReport::faithful(),
+        text,
+        losses,
     };
     renderer.run(&drawing.items);
 
@@ -254,7 +260,7 @@ pub(super) fn matrix_transform(matrix: &Matrix) -> Transform {
     )
 }
 
-impl Renderer {
+impl Renderer<'_> {
     fn loss(&mut self, code: &str, detail: impl Into<String>) {
         self.losses.push(code, detail);
     }
@@ -408,13 +414,9 @@ impl Renderer {
             DrawBody::Shape(shape) => geometry::shape_path(shape.kind),
             DrawBody::Path(path_draw) => geometry::path_draw(path_draw),
             DrawBody::Text(text) => {
-                self.loss(
-                    "text",
-                    format!(
-                        "text run {:?} is not rasterized (glyph rendering is not modelled)",
-                        text.content
-                    ),
-                );
+                let transform = self.run_transform(draw, run_scale);
+                let mask = self.compose_run_mask(draw, scope_clip);
+                self.paint_text(draw, text, transform, mask.as_ref());
                 return;
             }
             DrawBody::Image(_) => return,
@@ -517,6 +519,45 @@ impl Renderer {
                     .stroke_path(&path, &paint, &stroke, transform, mask.as_ref());
             }
         }
+    }
+
+    /// Paints a text run: lays out its glyph and decoration path in the
+    /// run's anchor-local frame, then fills it with the run colour through
+    /// the run's transform, clip mask, and paint opacity.
+    fn paint_text(
+        &mut self,
+        draw: &Draw,
+        text: &crate::TextDraw,
+        transform: Transform,
+        mask: Option<&Mask>,
+    ) {
+        let Some(layout) = self.text.layout(text, &mut self.losses) else {
+            return;
+        };
+        #[cfg(feature = "gradients")]
+        let alpha = {
+            let mut alpha = 1.0_f32;
+            if let Some(fill) = &draw.paint.fill {
+                alpha = clamp_alpha(alpha * fill_opacity(fill));
+            }
+            clamp_alpha(alpha * draw.paint.opacity)
+        };
+        #[cfg(not(feature = "gradients"))]
+        let alpha = {
+            let _ = draw;
+            1.0_f32
+        };
+        let mut paint = Paint::default();
+        paint.set_color(SkColor::from_rgba8(
+            text.color.red,
+            text.color.green,
+            text.color.blue,
+            alpha_byte(alpha),
+        ));
+        paint.anti_alias = true;
+        let transform = transform.pre_concat(layout.transform);
+        self.pixmap
+            .fill_path(&layout.path, &paint, FillRule::Winding, transform, mask);
     }
 
     /// The run's own transform: record units -> canvas device units
