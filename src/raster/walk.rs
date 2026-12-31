@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+#[cfg(feature = "gradients")]
+use crate::Gradient;
 use crate::{
     Arrangement, BareRect, ClipShape, Color, Dash, DeviceBrush, DevicePaint, Draw, DrawBody,
     Drawing, Fill, FillStyle, HatchPatternDef, HatchStyle, ImageArrangement, ImageDraw, Item,
@@ -36,12 +38,26 @@ struct StrokeSpec {
     miter_limit: f32,
 }
 
-/// A resolved fill: a solid colour or a reference to a defined pattern,
-/// with its alpha in `0..=1`.
+/// A resolved fill: a solid colour, a gradient, or a reference to a defined
+/// pattern, with its alpha in `0..=1`.
 enum FillSpec {
-    Solid { color: Color, alpha: f32 },
-    RasterPattern { id: String, alpha: f32 },
-    Hatch { id: String, alpha: f32 },
+    Solid {
+        color: Color,
+        alpha: f32,
+    },
+    #[cfg(feature = "gradients")]
+    Gradient {
+        gradient: Gradient,
+        alpha: f32,
+    },
+    RasterPattern {
+        id: String,
+        alpha: f32,
+    },
+    Hatch {
+        id: String,
+        alpha: f32,
+    },
 }
 
 impl FillSpec {
@@ -50,6 +66,8 @@ impl FillSpec {
             FillSpec::Solid { alpha, .. }
             | FillSpec::RasterPattern { alpha, .. }
             | FillSpec::Hatch { alpha, .. } => *alpha,
+            #[cfg(feature = "gradients")]
+            FillSpec::Gradient { alpha, .. } => *alpha,
         }
     }
 
@@ -58,6 +76,8 @@ impl FillSpec {
             FillSpec::Solid { alpha, .. }
             | FillSpec::RasterPattern { alpha, .. }
             | FillSpec::Hatch { alpha, .. } => alpha,
+            #[cfg(feature = "gradients")]
+            FillSpec::Gradient { alpha, .. } => alpha,
         }
     }
 }
@@ -221,7 +241,7 @@ fn whole_pixels(extent: f64) -> Option<u32> {
     Some(rounded as u32)
 }
 
-fn matrix_transform(matrix: &Matrix) -> Transform {
+pub(super) fn matrix_transform(matrix: &Matrix) -> Transform {
     // The model is a row-vector matrix: x' = m11*x + m21*y + dx,
     // y' = m12*x + m22*y + dy — matching tiny-skia's from_row(sx, ky, kx, sy, tx, ty).
     Transform::from_row(
@@ -550,8 +570,8 @@ impl Renderer {
         mask
     }
 
-    /// Paints a resolved fill: a solid colour, a tiled raster pattern, or a
-    /// hatched pattern, all through the run's clip mask.
+    /// Paints a resolved fill: a solid colour, a gradient, a tiled raster
+    /// pattern, or a hatched pattern, all through the run's clip mask.
     fn paint_fill(
         &mut self,
         fill: &FillSpec,
@@ -572,12 +592,46 @@ impl Renderer {
                 self.pixmap
                     .fill_path(path, &paint, FillRule::Winding, transform, mask);
             }
+            #[cfg(feature = "gradients")]
+            FillSpec::Gradient { gradient, alpha } => {
+                self.paint_gradient(gradient, *alpha, path, transform, mask);
+            }
             FillSpec::RasterPattern { id, alpha } => {
                 self.paint_raster_pattern(id, *alpha, path, transform, mask);
             }
             FillSpec::Hatch { id, alpha } => {
                 self.paint_hatch(id, *alpha, path, transform, mask);
             }
+        }
+    }
+
+    /// Paints a gradient fill through a tiny-skia gradient shader; the
+    /// shader transform maps gradient coordinates into the path's own
+    /// coordinate space (tiny-skia post-concatenates the run transform).
+    /// A gradient that cannot be lowered is recorded as a `gradient-fill`
+    /// loss; a degenerate bounding box paints nothing.
+    #[cfg(feature = "gradients")]
+    fn paint_gradient(
+        &mut self,
+        gradient: &Gradient,
+        alpha: f32,
+        path: &Path,
+        transform: Transform,
+        mask: Option<&Mask>,
+    ) {
+        match super::gradient::shader(gradient, path) {
+            Ok(Some(mut shader)) => {
+                shader.apply_opacity(clamp_alpha(alpha));
+                let paint = Paint {
+                    shader,
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                self.pixmap
+                    .fill_path(path, &paint, FillRule::Winding, transform, mask);
+            }
+            Ok(None) => {}
+            Err(detail) => self.loss("gradient-fill", detail),
         }
     }
 
@@ -1070,8 +1124,11 @@ fn resolve_model_paint(
                     });
                 }
                 #[cfg(feature = "gradients")]
-                FillStyle::Gradient(_) => {
-                    losses.push("gradient-fill", "gradient fill is not rasterized");
+                FillStyle::Gradient(gradient) => {
+                    fill_spec = Some(FillSpec::Gradient {
+                        gradient: gradient.clone(),
+                        alpha: clamp_alpha(fill_opacity(fill)),
+                    });
                 }
                 FillStyle::PatternRef { id } => {
                     fill_spec = Some(FillSpec::RasterPattern {
@@ -1332,7 +1389,7 @@ fn clamp_alpha(value: f32) -> f32 {
 }
 
 /// Quantizes an alpha in `0..=1` to the 8-bit channel.
-fn alpha_byte(alpha: f32) -> u8 {
+pub(super) fn alpha_byte(alpha: f32) -> u8 {
     (clamp_alpha(alpha) * 255.0).round() as u8
 }
 

@@ -13,6 +13,8 @@
 
 #[cfg(feature = "raster")]
 mod geometry;
+#[cfg(all(feature = "raster", feature = "gradients"))]
+mod gradient;
 #[cfg(feature = "raster")]
 mod walk;
 
@@ -93,6 +95,12 @@ impl RasterOptions {
 /// * **paint** — solid fills and strokes, stroke widths (all [`crate::Width`]
 ///   forms), caps, joins, miter limits, and dash arrays, from either the
 ///   normalized [`crate::PathPaint`] or the resolved [`crate::DevicePaint`];
+/// * **gradient fills** (`gradients` feature) — linear gradients and
+///   two-circle radial gradients (with optional focal point and focal
+///   radius), in `UserSpaceOnUse` or `ObjectBoundingBox` units, with an
+///   optional gradient transform, all three spread modes (`Pad`, `Reflect`,
+///   `Repeat`), stop alpha, fill opacity, and run opacity, honouring group
+///   transforms and clips;
 /// * **pattern fills** — raster patterns ([`crate::Item::DefineRasterPattern`])
 ///   are decoded (PNG and JPEG) and tiled in the path's coordinate space
 ///   with the tile grid anchored at the path's bounding-box origin; hatch
@@ -116,18 +124,19 @@ impl RasterOptions {
 ///
 /// Anything the drawing carries that is not representable is recorded in the
 /// returned [`LossReport`] rather than silently dropped — text runs, gradient
-/// fills, pattern or hatch references with no matching definition (or an
-/// undecodable pattern payload), embedded images whose payload cannot be
-/// decoded, and a `ClipFromPath` with no current drawing path. Per the
-/// eikogram projection contract, a non-empty report is answered as `Err`
-/// (faithful or loud).
+/// fills with no colour stops or invalid/non-finite geometry or a
+/// non-invertible transform, pattern or hatch references with no matching
+/// definition (or an undecodable pattern payload), embedded images whose
+/// payload cannot be decoded, and a `ClipFromPath` with no current drawing
+/// path. Per the eikogram projection contract, a non-empty report is answered
+/// as `Err` (faithful or loud).
 ///
 /// # Errors
 ///
 /// Returns a [`LossReport`] when the options or canvas cannot produce a
 /// surface (`invalid-options`, `invalid-canvas`), or when any item in the
 /// drawing cannot be represented faithfully (one entry per loss, e.g. `text`,
-/// `image`, `pattern-fill`, `hatch-fill`, `clip-from-path`).
+/// `image`, `pattern-fill`, `hatch-fill`, `gradient-fill`, `clip-from-path`).
 #[cfg(feature = "raster")]
 pub fn rasterize(drawing: &Drawing, options: &RasterOptions) -> Result<Surface, LossReport> {
     walk::render(drawing, options)

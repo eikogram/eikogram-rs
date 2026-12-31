@@ -613,7 +613,7 @@ fn fill_opacity_and_run_opacity_are_applied() {
 
 #[cfg(feature = "gradients")]
 #[test]
-fn gradient_fill_is_a_loud_loss() {
+fn gradient_fill_renders_instead_of_a_loss() {
     let gradient = eikogram::Gradient::linear(
         eikogram::GradientPoint::new(0.0, 0.0),
         eikogram::GradientPoint::new(1.0, 0.0),
@@ -627,8 +627,13 @@ fn gradient_fill_is_a_loud_loss() {
         paint: paint(Some(Fill::gradient(gradient)), None),
         ..rect_draw(0.0, 0.0, 10.0, 10.0, PathPaint::default())
     }));
-    let report = rasterize(&drawing, &RasterOptions::new(1.0)).expect_err("gradients are loud");
-    assert_eq!(report.entries()[0].code, "gradient-fill");
+    let surface = rasterize(&drawing, &RasterOptions::new(1.0)).expect("faithful gradient raster");
+    // The unit-box axis spans the 10-wide rect: the left edge is red, the
+    // right edge blue.
+    let left = pixel(&surface, 0, 5);
+    let right = pixel(&surface, 9, 5);
+    assert!(left[0] > 200 && left[2] < 60, "gradient start: {left:?}");
+    assert!(right[2] > 200 && right[0] < 60, "gradient end: {right:?}");
 }
 
 fn fill_style(style: FillStyle) -> Fill {
