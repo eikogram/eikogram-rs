@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] — 2027-01-01
+
+### Added
+
+- Raster gradient fills: `FillStyle::Gradient` paints linear and two-circle
+  radial gradients through tiny-skia shaders with `ObjectBoundingBox` /
+  `UserSpaceOnUse` units, gradient transforms, Pad/Reflect/Repeat spread,
+  stop opacity, fill/run opacity, groups and clips; the `gradient-fill`
+  loss remains only for invalid or unsupported gradients.
+
 ## [0.1.5] — 2026-12-31
 
 ### Added
