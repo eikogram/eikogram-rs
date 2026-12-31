@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] — 2027-01-01
+
+### Added
+
+- Text run rasterization in the raster feature when fonts are supplied via
+  RasterOptions::with_font/with_fonts: rustybuzz shaping and skrifa outlines,
+  Start/Middle/End anchors, AtY/Raised baselines, whole-degree rotation,
+  underline/strikeout, face selection by family/weight/italic and colour,
+  opacity, groups and clips. Loud loss codes for font substitution, missing
+  glyphs, invalid fonts, unsupported layouts and unavailable outlines; the
+  text loss remains when no fonts are supplied.
+
 ## [0.1.6] — 2027-01-01
 
 ### Added
