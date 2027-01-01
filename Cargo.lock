@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "eikogram"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "eikopixel",
  "eikopixel-png",
