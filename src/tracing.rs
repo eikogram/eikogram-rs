@@ -1189,7 +1189,7 @@ fn median_cut(entries: &[([u8; 3], u64)], target: usize) -> HashMap<[u8; 3], [u8
             if members.len() <= 1 {
                 continue;
             }
-            for channel in 0..3 {
+            for (channel, _) in entries[members[0]].0.iter().enumerate() {
                 let mut min = u8::MAX;
                 let mut max = u8::MIN;
                 for &member in members {
