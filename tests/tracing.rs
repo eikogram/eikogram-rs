@@ -741,11 +741,8 @@ fn from_surface_trait_matches_trace() {
 // ---------------------------------------------------------------------------
 
 fn surface_from_drawing(drawing: &Drawing, background: Option<[u8; 4]>) -> Surface {
-    let options = RasterOptions {
-        scale: 1.0,
-        background,
-        fonts: Vec::new(),
-    };
+    let mut options = RasterOptions::new(1.0);
+    options.background = background;
     rasterize(drawing, &options).expect("faithful raster")
 }
 

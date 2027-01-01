@@ -31,6 +31,7 @@ names, no PostScript operators:
 | `gradients`| the gradient/alpha paint vocabulary (linear/radial gradient fills)     |
 | `diagnostics` | the diagnostics-v1 report model (`eikogram::diagnostics`)           |
 | `layout`   | text layout (`eikogram::layout`): UAX #14 + kinsoku line breaks, UAX #9 bidi, box/glue/penalty line breaking, smart quotes, multi-run paragraphs; with `raster`, bidirectional and wrapped raster text |
+| `pathops`  | geometry and path operations (`eikogram::pathops`, alias `ops`): anchor-based `PathData` ↔ `PathGeometry` adapters, curve-preserving booleans, Pathfinder/Shape Builder regions, Live Paint, offset and outline stroke, simplify, cubic fitting, live corners, shape recognition, arc-length, containment, flattening; off by default |
 
 ## Diagnostics
 
@@ -178,6 +179,101 @@ with enclosed-fill recursion (`Overlapping` falls back to abutting and records
 `overlap-flattened`), JPEG deblocking, cut-edge settlement of semi-transparent
 pixels, rare-colour preservation for Automatic, and thin-arm extraction from
 wider shapes in centre-line mode.
+
+## Geometry and path operations (`pathops` feature)
+
+The optional `pathops` feature (alias `ops`) adds `eikogram::pathops`, adapted
+from Photocraft's `craft-geom` and `craft-pathops` (craft-libs, MIT OR
+Apache-2.0; see `NOTICE`). It is off by default so model-only consumers keep
+the crate's zero-dependency footprint. It depends on `kurbo` 0.13, `serde`,
+`thiserror`, and the vendored patched `linesweeper` 0.5.0 fork
+(`vendor/linesweeper`, MIT OR Apache-2.0).
+
+```rust
+use eikogram::pathops::{Cap, Join, PathData, SimplifyOptions, outline_stroke, simplify};
+use eikogram::{CoordJoin, PathGeometry, Segment};
+
+let geometry = PathGeometry {
+    segments: vec![
+        Segment::MoveTo { x: 0.0, y: 0.0 },
+        Segment::LineTo { x: 40.0, y: 0.0 },
+        Segment::LineTo { x: 40.0, y: 20.0 },
+        Segment::LineTo { x: 0.0, y: 20.0 },
+        Segment::Close,
+    ],
+    join: CoordJoin::Tuple,
+};
+let path = PathData::from_path_geometry(&geometry);
+let outlined = outline_stroke(&path, 2.0, Cap::Round, Join::Round, 4.0);
+let simplified = simplify(&outlined, 0.01);
+let back: PathGeometry = simplified.to_path_geometry();
+```
+
+### Model and adapters
+
+`eikogram::pathops::geom` carries the anchor-based editable path model
+(`PathData`, `SubPath`, `Anchor`, `AnchorKind`, `FillRule`), the shape
+generators (`shapes`), arc-length parameterisation (`ArcPath`), live corners
+(`corners::cut_corners`, `path_corners`, `fitted_radii`), shape recognition
+(`recognize`), curvature, the projective `Homography`, fill/stroke containment
+and hit testing (`hit::fill_contains`, `stroke_contains`,
+`distance_to_outline`), and the bounded `flatten`. `PathData` and the
+`PathGeometry` segment list convert both ways through `pathops::adapt`
+(`PathData::from_path_geometry`, `PathData::to_path_geometry`,
+`PathGeometry::to_path_data`, `From` impls); `ArcTo` segments are decomposed
+into cubic segments with the SVG arc parameterisation on the way in, and
+round-trips emit `LineTo` for retracted handles and `CubicTo` otherwise.
+
+### Operations
+
+- **Booleans** (`boolean`, `try_boolean`, `boolean_n`, `try_boolean_n`,
+  `unite_all`, `try_unite_all`, `normalize`, `area`): curve-preserving
+  boolean ops (`BoolOp::{Union, Intersect, Difference, Xor}`) over the
+  patched `linesweeper` sweep line, with refitted joints, merged collinear
+  pieces, kept input anchors and sliver dropping.
+- **Pathfinder and Shape Builder** (`pathfinder`, `pathfinder_with`,
+  `pathfinder_woven`, `regions`, `region_at`, `merge_regions`,
+  `shape_builder`, `shape_builder_with_gap`, `adjacency`): the ten
+  Pathfinder operations, all arrangement faces with their sources, woven
+  over/under stacks, gap bridging, and the planar map with edge adjacency.
+- **Live Paint** (`live_paint`, `live_paint_with_gaps`, `find_gaps`,
+  `interior_point`, `shape_builder_with_mixed_lines`).
+- **Offset and stroke** (`offset_path`, `try_offset_path`, `outline_stroke`,
+  `stroke_region`, `trap_band`, `thinner_than`): positive/negative offset
+  with joins and miter limits, stroke outlining through `kurbo::stroke`
+  normalised to remove join overlaps, and trap/thickness helpers.
+- **Editing** (`simplify`, `simplify_with`, `simplify_part`, `smooth`,
+  `remove_redundant_points`, `add_anchor_points`, `average`, `join`,
+  `split_into_grid`, `remove_anchor`, `remove_anchors`, `start_nearest`):
+  least-squares cubic refitting with corner preservation, smoothing, and
+  point cleanup.
+- **Cubic fitting** (`fit_cubics`, `fit_cubics_through`).
+- **Corners and recognition** (`geom::corners::cut_corners`,
+  `geom::recognize::recognize`, `geom::arc::ArcPath`).
+- **Add-ons** (`pathops::addons`): keep-shape anchor reduction, cleanup and
+  rejoin, path precision tools (trim, extend, dashes, bridge, tangent
+  circles, reshape, shared edges), pen helpers, segment reshape, stencil
+  bridges.
+
+### Boundaries, not carried, and toolchain notes
+
+- Excluded as editor-only: the grid/pixel `snap` module of `craft-geom` and
+  VectorCraft's tool-crate commands (freehand, edit-path and other
+  interactive editor tools) are not part of this crate. Text-layout offset
+  (text-wrap) is not part of this module.
+- Upstream provenance and edits: the port is compiled as an edition-2021
+  module of `eikogram` (let chains were rewritten as nested conditions and
+  module paths adapted), the `craft_testkit`-based property harness is not
+  carried (its integration tests are adapted; eikogram adds its own adapter
+  and format-geometry round-trip tests), and `adapt.rs` is new.
+- Toolchain: upstream craft-libs declares edition 2024 and `rust-version =
+  1.95`; the eikogram crate stays edition 2021 with its existing floors, and
+  the port builds on Rust 1.94. The vendored `linesweeper` fork and `kurbo`
+  0.13 are edition-2024 crates, so enabling `pathops` has an effective
+  toolchain floor of Rust 1.85; the default (model-only) build is unchanged.
+  Upstream `craft-libs` also builds against a patched `kurbo` 0.13.1 (two
+  zero-tangent fixes in `src/stroke.rs`); this port uses the crates.io
+  `kurbo` 0.13.1 unless a workspace patch is added.
 
 ## Links
 

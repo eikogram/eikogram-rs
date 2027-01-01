@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Geometry and path operations (`pathops` feature, alias `ops`,
+  eikogram/eikogram-rs#11): `eikogram::pathops`, adapted from Photocraft's
+  `craft-geom` and `craft-pathops` with MIT/Apache attribution (`NOTICE`,
+  `vendor/linesweeper`). Adds the anchor-based `PathData` model with
+  `PathData` ↔ `PathGeometry` adapters (converting `ArcTo` through the SVG
+  cubic parameterisation), curve-preserving booleans (`boolean`,
+  `try_boolean`, `unite_all`, `normalize`, `area`) over the vendored patched
+  `linesweeper` 0.5.0 fork, Pathfinder / Shape Builder / Live Paint regions
+  and adjacency, offset path and outline stroke, simplify and the editing
+  operators, `fit_cubics`, live corners (`cut_corners`), shape recognition
+  (`recognize`), `ArcPath`, fill/stroke containment, flattening, and the
+  pathops add-ons. The feature is off by default; the default build keeps
+  the zero-dependency footprint. Upstream let-chain syntax is rewritten for
+  edition 2021; upstream unit tests and integration tests are adapted.
+
 - Enhanced raster tracing (`tracing` feature, eikogram/eikogram-rs#10): the
   craft-trace pipeline ported with MIT/Apache attribution (`NOTICE`,
   `LICENSE-MIT`, `LICENSE-APACHE`). New `TracingMode`, `TracingPalette`,

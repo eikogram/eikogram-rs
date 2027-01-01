@@ -56,6 +56,35 @@ SOFTWARE.
 The `quotes` language table is CLDR's `delimiters` data
 (https://cldr.unicode.org/), Copyright Unicode, Inc., Unicode License v3.
 
+Geometry and path operations (craft-geom, craft-pathops)
+
+The geometry and path-operations module (`src/pathops/`: the `geom` subtree,
+the path operations, the `adapt` adapters and their tests, and the adapted
+integration tests under `tests/pathops/`) is adapted from craft-geom and
+craft-pathops in craft-libs (https://github.com/storytold/craft-libs, crates
+`craft-geom` and `craft-pathops`), Copyright (c) 2026 ArtCraft Team and the
+craft-libs contributors, licensed under the MIT License or the Apache License,
+Version 2.0, at your option. This project takes that code under the MIT
+License (text above). The adapted files carry per-file attribution comments
+naming their craft-geom or craft-pathops source module. Changes for eikogram:
+the code is compiled as an edition-2021 module of eikogram (let chains written
+as nested conditions, module paths rewritten), the editor-only `snap` module
+and the `craft_testkit`-based property harness are not carried, and the
+`PathData` <-> `PathGeometry` adapters (`src/pathops/adapt.rs`) and the
+eikogram format-geometry round-trip tests are new.
+
+Booleans use the vendored patched linesweeper 0.5.0 fork
+(`vendor/linesweeper`): linesweeper is Copyright (c) 2018 Raph Levien,
+licensed under MIT OR Apache-2.0; the upstream package, its license files and
+the local changes are recorded in `vendor/linesweeper/SOURCE.json` and
+`vendor/linesweeper/README.craft.md`.
+
+The optional `pathops` feature depends on kurbo 0.13.1 (Copyright (c) 2018
+the Kurbo Authors, MIT OR Apache-2.0), thiserror 2 (MIT OR Apache-2.0) and,
+through the vendored linesweeper fork, arrayvec, polycool, rustc-hash and
+smallvec (all MIT OR Apache-2.0). Test targets use proptest (MIT OR
+Apache-2.0).
+
 Font fixtures
 -------------
 

@@ -51,17 +51,46 @@ layout = [
     "dep:unicode-linebreak",
     "dep:unicode-segmentation",
 ]
+# The geometry/path-operations module (`eikogram::pathops`): the anchor-based
+# PathData model and curve-preserving booleans, Pathfinder and Shape Builder
+# regions, Live Paint, offset path and outline stroke, simplify, cubic fitting,
+# shape recognition, live corners, arc-length parameterisation and fill/stroke
+# containment, adapted from Photocraft's craft-geom and craft-pathops
+# (MIT OR Apache-2.0). Depends on kurbo, serde, thiserror and the vendored
+# patched linesweeper fork (`vendor/linesweeper`). Off by default so
+# model-only consumers keep the crate's zero-dependency footprint.
+pathops = [
+    "dep:kurbo",
+    "dep:linesweeper",
+    "dep:serde",
+    "dep:thiserror",
+]
+# Alias for `pathops`.
+ops = ["pathops"]
 
 [dependencies]
 eikopixel = { version = "0.1.0", optional = true }
 eikopixel-png = { version = "0.2", optional = true }
+kurbo = { version = "0.13", features = ["serde"], optional = true }
+linesweeper = { path = "vendor/linesweeper", optional = true }
 rustybuzz = { version = "0.20", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 skrifa = { version = "0.44", default-features = false, features = ["std"], optional = true }
+thiserror = { version = "2", optional = true }
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"], optional = true }
 unicode-bidi = { version = "0.3.18", optional = true }
 unicode-bidi-mirroring = { version = "0.4.0", optional = true }
 unicode-linebreak = { version = "0.1.5", optional = true }
 unicode-segmentation = { version = "1.13", optional = true }
 zune-jpeg = { version = "0.5", default-features = false, features = ["std"], optional = true }
+
+[dev-dependencies]
+proptest = "1"
+serde_json = "1"
+
+[workspace]
+# The vendored patched linesweeper fork is a path dependency carried in-tree
+# (vendor/linesweeper, MIT OR Apache-2.0); keep it out of the workspace so its
+# own dev-dependencies are not resolved.
+exclude = ["vendor/linesweeper"]
