@@ -105,6 +105,17 @@
 //! off by default so model-only consumers keep the crate's zero-dependency
 //! footprint.
 //!
+//! The optional `pathops` feature carries the geometry and path-operations
+//! module ([`pathops`]): the anchor-based editable path model with adapters
+//! to and from [`PathGeometry`], curve-preserving booleans, Pathfinder /
+//! Shape Builder regions, Live Paint, offset path and outline stroke,
+//! simplify, cubic fitting, live corners, shape recognition, arc-length
+//! parameterisation, fill/stroke containment and flattening, adapted from
+//! Photocraft's `craft-geom` and `craft-pathops` (MIT OR Apache-2.0). It
+//! depends on `kurbo`, `serde`, `thiserror` and the vendored patched
+//! `linesweeper` fork, so it is off by default and model-only consumers keep
+//! the crate's zero-dependency footprint.
+//!
 //! ## Boundaries
 //!
 //! Pure data; deterministic construction; zero format concepts. EMF mapping
@@ -119,6 +130,8 @@ pub mod geometry;
 #[cfg(feature = "layout")]
 pub mod layout;
 pub mod paint;
+#[cfg(feature = "pathops")]
+pub mod pathops;
 pub mod projection;
 pub mod raster;
 pub mod text;
