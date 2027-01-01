@@ -20,6 +20,8 @@
 //!   [`TextAnchor::Middle`] centres the total shaped advance on `x`
 //!   (`-advance / 2`); [`TextAnchor::End`] ends the run at `x`
 //!   (`-advance`). This is the SVG `text-anchor` convention the model emits.
+//!   With the `layout` feature, a right-to-left paragraph anchors at its start
+//!   (right) edge for `Start` and at its end (left) edge for `End`.
 //! * **rotation** — whole degrees, clockwise positive in the y-down output
 //!   space (the SVG `rotate()` sign, matching the PDF text matrix, the PS
 //!   `Rotate(-rotation)` operator, the EMF/WMF escapement conversion, and
@@ -35,6 +37,36 @@
 //!   scale. A font without a usable metric falls back to 10% of the em
 //!   below the baseline (underline) or 30% above (strikeout), with 5% of
 //!   the em thickness.
+//!
+//! # Bidirectional and line layout
+//!
+//! With the `layout` feature enabled (see [`crate::layout`]) a run's content
+//! is laid out with UAX #9 bidirectional levels and UAX #14 line breaks
+//! instead of assuming one left-to-right line:
+//!
+//! * **bidi** — the paragraph's embedding levels are resolved over the whole
+//!   run; each line is reordered into visual runs (rules L1 and L2), every
+//!   directional run is shaped in its own direction (a right-to-left run is
+//!   shaped right-to-left, the shaper mirroring characters per rule L4), and
+//!   the runs are placed left to right. A right-to-left or mixed run is no
+//!   longer a `text-layout-unsupported` loss.
+//! * **mandatory breaks** — newlines and the other UAX #14 mandatory breaks
+//!   split the run into lines laid downward, each line advancing
+//!   `1.2 * font_height` from the previous baseline. The line-separator
+//!   characters are not drawn.
+//! * **soft wrapping** — when [`RasterOptions::text_wrap`](super::RasterOptions::text_wrap)
+//!   is set to a positive finite width, the run is wrapped to that measure
+//!   with UAX #14 and kinsoku ([`RasterOptions::text_breaks`](super::RasterOptions::text_breaks):
+//!   JLREQ/CLREQ kinsoku, Korean word rules, Indic akshara breaks), breaking
+//!   overlong words between extended grapheme clusters. Lines are aligned to
+//!   the anchor (`Start`, `Middle`, `End`) within the measure, direction-
+//!   aware for right-to-left paragraphs. Nothing is wrapped when the width is
+//!   `None`.
+//! * **decorations** span each line's advance on the line's baseline.
+//!
+//! Without the `layout` feature only single-line, left-to-right horizontal
+//! runs are laid out; a right-to-left or vertical run records
+//! `text-layout-unsupported`.
 //!
 //! # Font selection
 //!
@@ -53,15 +85,17 @@
 //!
 //! * `text` — the run cannot be rasterized at all: no fonts were supplied,
 //!   every supplied font was unusable, or the run's placement or font
-//!   height is non-finite or non-positive.
+//!   height is non-finite or non-positive (or, with `layout`, the configured
+//!   text wrap width is).
 //! * `text-font-invalid` — a supplied font blob (or a face inside it) could
 //!   not be parsed, or the selected face has no usable framing data.
 //! * `text-font-substituted` — the requested family is not among the
 //!   supplied fonts; the first usable face was used instead.
 //! * `text-missing-glyph` — the selected font has no glyph for a character
 //!   in the run (the `.notdef` glyph is not drawn).
-//! * `text-layout-unsupported` — shaping resolved to a non-left-to-right or
-//!   vertical flow, which this rasterizer does not lay out.
+//! * `text-layout-unsupported` — shaping resolved to a vertical flow, which
+//!   this rasterizer does not lay out; without the `layout` feature a
+//!   right-to-left flow is reported here too.
 //! * `text-outline-unavailable` — the selected font has no usable vector
 //!   outline for a shaped glyph (e.g. a bitmap-only font), or the outline
 //!   failed to draw.
@@ -168,6 +202,12 @@ fn normalize_family(name: &str) -> String {
 pub(super) struct TextEngine<'a> {
     blobs: &'a [Vec<u8>],
     faces: Vec<FontFace>,
+    /// Soft-wrap width for text runs, when the caller configured one.
+    #[cfg(feature = "layout")]
+    wrap: Option<f64>,
+    /// Line-break options for text runs.
+    #[cfg(feature = "layout")]
+    breaks: crate::layout::segment::Options,
 }
 
 /// A laid-out text run: the filled path in anchor-local coordinates
@@ -177,6 +217,270 @@ pub(super) struct TextEngine<'a> {
 pub(super) struct TextLayout {
     pub(super) path: Path,
     pub(super) transform: Transform,
+}
+
+/// Shaped glyphs with their positions, as HarfBuzz returns them.
+type ShapedGlyphs = Vec<(rustybuzz::GlyphInfo, rustybuzz::GlyphPosition)>;
+
+/// A shaped slice of a text run placed in the anchor-local frame.
+struct PlacedPiece {
+    /// The shaped glyphs with their positions.
+    glyphs: ShapedGlyphs,
+    /// The shaped slice; glyph clusters index into it.
+    text: String,
+    /// Pen origin along the baseline, output units (includes the anchor
+    /// shift).
+    x: f64,
+    /// Baseline offset below the run's first baseline, output units (positive
+    /// downward).
+    baseline: f64,
+}
+
+/// The horizontal span of a decoration on one line.
+struct DecorationSpan {
+    x: f64,
+    advance: f64,
+    baseline: f64,
+}
+
+/// Shapes one slice with HarfBuzz (rustybuzz) and returns the resolved
+/// direction, the shaped glyphs and the advance in font units.
+fn shape_slice(
+    shaper: &rustybuzz::Face<'_>,
+    text: &str,
+    direction: Option<rustybuzz::Direction>,
+) -> (rustybuzz::Direction, ShapedGlyphs, f64) {
+    let mut buffer = rustybuzz::UnicodeBuffer::new();
+    buffer.push_str(text);
+    buffer.guess_segment_properties();
+    if let Some(direction) = direction {
+        buffer.set_direction(direction);
+    }
+    let resolved = buffer.direction();
+    let glyphs = rustybuzz::shape(shaper, &[], buffer);
+    let positions = glyphs.glyph_positions();
+    let advance = positions
+        .iter()
+        .map(|position| f64::from(position.x_advance))
+        .sum::<f64>();
+    let shaped = glyphs
+        .glyph_infos()
+        .iter()
+        .copied()
+        .zip(positions.iter().copied())
+        .collect();
+    (resolved, shaped, advance)
+}
+
+/// Whether a shaping direction is horizontal (laid out by this rasterizer).
+fn is_horizontal(direction: rustybuzz::Direction) -> bool {
+    matches!(
+        direction,
+        rustybuzz::Direction::LeftToRight
+            | rustybuzz::Direction::RightToLeft
+            | rustybuzz::Direction::Invalid
+    )
+}
+
+/// The anchor's pen offset for a line of `advance` width. `rtl`: the line's
+/// paragraph direction is right to left, so `Start` is the right edge and
+/// `End` the left.
+fn anchor_shift(anchor: TextAnchor, advance: f64, rtl: bool) -> f64 {
+    match anchor {
+        TextAnchor::Start => {
+            if rtl {
+                -advance
+            } else {
+                0.0
+            }
+        }
+        TextAnchor::Middle => -advance / 2.0,
+        TextAnchor::End => {
+            if rtl {
+                0.0
+            } else {
+                -advance
+            }
+        }
+    }
+}
+
+/// The transform that rotates the anchor-local frame about the anchor point
+/// `(x, baseline_y)` and places it at the resolved output position.
+fn run_transform(text: &TextDraw) -> Transform {
+    let baseline_y = match text.baseline {
+        BaselineMode::AtY => text.y,
+        BaselineMode::Raised => text.y + text.font_height * RAISED_BASELINE_FRACTION,
+    };
+    let radians = f64::from(text.rotation.unwrap_or(0)).to_radians();
+    let (sin, cos) = radians.sin_cos();
+    Transform::from_row(
+        cos as f32,
+        sin as f32,
+        -sin as f32,
+        cos as f32,
+        text.x as f32,
+        baseline_y as f32,
+    )
+}
+
+/// Builds the filled path of the placed pieces and decorations and attaches
+/// the run's placement transform. Records missing-glyph and unavailable-
+/// outline losses.
+#[allow(clippy::too_many_arguments)]
+fn finish_layout(
+    font: &FontRef<'_>,
+    scale: f64,
+    units_per_em: f64,
+    pieces: &[PlacedPiece],
+    decorations: &[DecorationSpan],
+    text: &TextDraw,
+    face_label: &str,
+    losses: &mut LossReport,
+) -> Option<TextLayout> {
+    let metrics = font.metrics(Size::unscaled(), LocationRef::default());
+    let outlines = font.outline_glyphs();
+    let mut builder = PathBuilder::new();
+    let mut missing_cluster: Option<(usize, u32)> = None;
+    let mut outline_loss = false;
+    for (piece_index, piece) in pieces.iter().enumerate() {
+        let mut pen_font_units = 0.0_f64;
+        for (info, position) in &piece.glyphs {
+            let glyph_id = info.glyph_id;
+            if glyph_id == 0 {
+                let key = (piece_index, info.cluster);
+                if missing_cluster != Some(key) {
+                    missing_cluster = Some(key);
+                    let character = piece
+                        .text
+                        .get(info.cluster as usize..)
+                        .and_then(|rest| rest.chars().next());
+                    let description = match character {
+                        Some(character) => {
+                            format!("{character:?} (U+{:04X})", u32::from(character))
+                        }
+                        None => format!("cluster {}", info.cluster),
+                    };
+                    losses.push(
+                        "text-missing-glyph",
+                        format!(
+                            "text run {:?} has no glyph for {description} in {}",
+                            text.content, face_label
+                        ),
+                    );
+                }
+            } else if let Some(outline) = outlines.get(skrifa::GlyphId::new(glyph_id)) {
+                let dx = piece.x + (pen_font_units + f64::from(position.x_offset)) * scale;
+                let dy = piece.baseline - f64::from(position.y_offset) * scale;
+                let mut glyph_pen = GlyphPen {
+                    builder: &mut builder,
+                    dx,
+                    dy,
+                    scale,
+                };
+                let settings = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
+                if let Err(error) = outline.draw(settings, &mut glyph_pen) {
+                    if !outline_loss {
+                        outline_loss = true;
+                        losses.push(
+                            "text-outline-unavailable",
+                            format!(
+                                "glyph {glyph_id} in {face_label} has no usable outline: {error}"
+                            ),
+                        );
+                    }
+                }
+            } else if !outline_loss {
+                outline_loss = true;
+                losses.push(
+                    "text-outline-unavailable",
+                    format!("glyph {glyph_id} in {face_label} has no usable vector outline"),
+                );
+            }
+            pen_font_units += f64::from(position.x_advance);
+        }
+    }
+    for span in decorations {
+        if text.underline {
+            let (top, thickness) = decoration_vertical(
+                metrics.underline,
+                scale,
+                units_per_em,
+                FALLBACK_UNDERLINE_OFFSET_EM,
+                FALLBACK_DECORATION_THICKNESS_EM,
+            );
+            push_decoration(
+                &mut builder,
+                span.x,
+                span.advance,
+                span.baseline + top,
+                thickness,
+            );
+        }
+        if text.strikeout {
+            let (top, thickness) = decoration_vertical(
+                metrics.strikeout,
+                scale,
+                units_per_em,
+                FALLBACK_STRIKEOUT_OFFSET_EM,
+                FALLBACK_DECORATION_THICKNESS_EM,
+            );
+            push_decoration(
+                &mut builder,
+                span.x,
+                span.advance,
+                span.baseline + top,
+                thickness,
+            );
+        }
+    }
+    let path = builder.finish()?;
+    Some(TextLayout {
+        path,
+        transform: run_transform(text),
+    })
+}
+
+/// Splits `content` at mandatory line breaks: each returned range is one
+/// line's displayed text, without the line-separator characters. A trailing
+/// break adds no trailing empty line.
+#[cfg(feature = "layout")]
+fn mandatory_line_ranges(
+    content: &str,
+    options: &crate::layout::segment::Options,
+) -> Vec<std::ops::Range<usize>> {
+    let len = content.len();
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    for brk in crate::layout::segment::line_breaks(content, options) {
+        if !brk.mandatory {
+            continue;
+        }
+        let offset = brk.offset.min(len);
+        let mut end = offset;
+        while end > start {
+            match content[..end].chars().next_back() {
+                Some(c) if is_line_break_char(c) => end -= c.len_utf8(),
+                _ => break,
+            }
+        }
+        ranges.push(start..end.max(start));
+        start = offset;
+    }
+    if ranges.is_empty() {
+        ranges.push(0..len);
+    }
+    ranges
+}
+
+/// Whether `c` is a mandatory line break character (UAX #14 class BK, CR, LF
+/// or NL).
+#[cfg(feature = "layout")]
+fn is_line_break_char(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\u{0085}' | '\u{000B}' | '\u{000C}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 impl<'a> TextEngine<'a> {
@@ -218,6 +522,10 @@ impl<'a> TextEngine<'a> {
         TextEngine {
             blobs: &options.fonts,
             faces,
+            #[cfg(feature = "layout")]
+            wrap: options.text_wrap,
+            #[cfg(feature = "layout")]
+            breaks: options.text_breaks,
         }
     }
 
@@ -322,14 +630,49 @@ impl<'a> TextEngine<'a> {
             return None;
         };
         let scale = text.font_height / f64::from(units_per_em);
+        #[cfg(feature = "layout")]
+        {
+            self.layout_laid_out(
+                text,
+                &font,
+                &shaper,
+                scale,
+                f64::from(units_per_em),
+                &face,
+                losses,
+            )
+        }
+        #[cfg(not(feature = "layout"))]
+        {
+            self.layout_single_ltr(
+                text,
+                &font,
+                &shaper,
+                scale,
+                f64::from(units_per_em),
+                &face,
+                losses,
+            )
+        }
+    }
 
-        // Shape the whole run with HarfBuzz's algorithm. Only horizontal,
-        // left-to-right runs are laid out; a right-to-left or vertical
-        // resolution is reported rather than mirrored silently.
-        let mut buffer = rustybuzz::UnicodeBuffer::new();
-        buffer.push_str(&text.content);
-        buffer.guess_segment_properties();
-        match buffer.direction() {
+    /// The single-line, left-to-right layout (without the `layout` feature):
+    /// only horizontal left-to-right runs are laid out; any other resolved
+    /// direction is reported as `text-layout-unsupported`.
+    #[cfg(not(feature = "layout"))]
+    #[allow(clippy::too_many_arguments)]
+    fn layout_single_ltr(
+        &self,
+        text: &TextDraw,
+        font: &FontRef<'_>,
+        shaper: &rustybuzz::Face<'_>,
+        scale: f64,
+        units_per_em: f64,
+        face: &FontFace,
+        losses: &mut LossReport,
+    ) -> Option<TextLayout> {
+        let (direction, glyphs, advance) = shape_slice(shaper, &text.content, None);
+        match direction {
             rustybuzz::Direction::LeftToRight | rustybuzz::Direction::Invalid => {}
             direction => {
                 losses.push(
@@ -343,122 +686,253 @@ impl<'a> TextEngine<'a> {
                 return None;
             }
         }
-        let glyphs = rustybuzz::shape(&shaper, &[], buffer);
-
-        let positions = glyphs.glyph_positions();
-        let total_advance = positions
-            .iter()
-            .map(|position| f64::from(position.x_advance))
-            .sum::<f64>()
-            * scale;
+        let total_advance = advance * scale;
         let anchor_dx = match text.anchor {
             TextAnchor::Start => 0.0,
             TextAnchor::Middle => -total_advance / 2.0,
             TextAnchor::End => -total_advance,
         };
+        let pieces = [PlacedPiece {
+            glyphs,
+            text: text.content.clone(),
+            x: anchor_dx,
+            baseline: 0.0,
+        }];
+        let decorations = [DecorationSpan {
+            x: anchor_dx,
+            advance: total_advance,
+            baseline: 0.0,
+        }];
+        finish_layout(
+            font,
+            scale,
+            units_per_em,
+            &pieces,
+            &decorations,
+            text,
+            &face.label,
+            losses,
+        )
+    }
 
-        let outlines = font.outline_glyphs();
-        let mut builder = PathBuilder::new();
-        let mut pen_font_units = 0.0_f64;
-        let mut missing_cluster = None;
-        let mut outline_loss = false;
-        for (info, position) in glyphs.glyph_infos().iter().zip(positions) {
-            let glyph_id = info.glyph_id;
-            if glyph_id == 0 {
-                if missing_cluster != Some(info.cluster) {
-                    missing_cluster = Some(info.cluster);
-                    let character = text
-                        .content
-                        .get(info.cluster as usize..)
-                        .and_then(|rest| rest.chars().next());
-                    let description = match character {
-                        Some(character) => {
-                            format!("{character:?} (U+{:04X})", u32::from(character))
-                        }
-                        None => format!("cluster {}", info.cluster),
-                    };
+    /// The laid-out path (with the `layout` feature): bidirectional visual
+    /// runs, mandatory line breaks, and optional soft wrapping to
+    /// [`RasterOptions::text_wrap`](super::RasterOptions::text_wrap).
+    #[cfg(feature = "layout")]
+    #[allow(clippy::too_many_arguments)]
+    fn layout_laid_out(
+        &self,
+        text: &TextDraw,
+        font: &FontRef<'_>,
+        shaper: &rustybuzz::Face<'_>,
+        scale: f64,
+        units_per_em: f64,
+        face: &FontFace,
+        losses: &mut LossReport,
+    ) -> Option<TextLayout> {
+        let mut pieces: Vec<PlacedPiece> = Vec::new();
+        let mut decorations: Vec<DecorationSpan> = Vec::new();
+        match self.wrap {
+            Some(width) => {
+                if !width.is_finite() || width <= 0.0 {
                     losses.push(
-                        "text-missing-glyph",
+                        "text",
                         format!(
-                            "text run {:?} has no glyph for {description} in {}",
-                            text.content, face.label
+                            "text run {:?} has a non-finite or non-positive text wrap width \
+                             {width}",
+                            text.content
                         ),
                     );
+                    return None;
                 }
-            } else if let Some(outline) = outlines.get(skrifa::GlyphId::new(glyph_id)) {
-                let dx = anchor_dx + (pen_font_units + f64::from(position.x_offset)) * scale;
-                let dy = -f64::from(position.y_offset) * scale;
-                let mut glyph_pen = GlyphPen {
-                    builder: &mut builder,
-                    dx,
-                    dy,
+                self.wrap_lines(
+                    text,
+                    width,
+                    shaper,
                     scale,
+                    &mut pieces,
+                    &mut decorations,
+                    losses,
+                )?;
+            }
+            None => {
+                self.break_lines(text, shaper, scale, &mut pieces, &mut decorations, losses)?;
+            }
+        }
+        finish_layout(
+            font,
+            scale,
+            units_per_em,
+            &pieces,
+            &decorations,
+            text,
+            &face.label,
+            losses,
+        )
+    }
+
+    /// Lays out a run on one line per mandatory break (UAX #14), with UAX #9
+    /// bidirectional ordering: the content is split at mandatory breaks, each
+    /// line's visual runs are shaped in their own direction and placed left to
+    /// right.
+    #[cfg(feature = "layout")]
+    #[allow(clippy::too_many_arguments)]
+    fn break_lines(
+        &self,
+        text: &TextDraw,
+        shaper: &rustybuzz::Face<'_>,
+        scale: f64,
+        pieces: &mut Vec<PlacedPiece>,
+        decorations: &mut Vec<DecorationSpan>,
+        losses: &mut LossReport,
+    ) -> Option<()> {
+        let content = text.content.as_str();
+        let line_advance = text.font_height * crate::layout::paragraph::DEFAULT_LEADING;
+        let ranges = mandatory_line_ranges(content, &self.breaks);
+        for (line_index, range) in ranges.iter().enumerate() {
+            let slice = &content[range.clone()];
+            let para =
+                crate::layout::bidi::Paragraph::new(slice, crate::layout::bidi::Direction::Auto);
+            let visual = para.visual_runs(0..slice.len());
+            let mut shaped_runs: Vec<(String, ShapedGlyphs, f64)> = Vec::new();
+            let mut advance = 0.0_f64;
+            for run in &visual {
+                let run_text = &slice[run.range.clone()];
+                if run_text.is_empty() {
+                    continue;
+                }
+                let direction = if run.is_rtl() {
+                    rustybuzz::Direction::RightToLeft
+                } else {
+                    rustybuzz::Direction::LeftToRight
                 };
-                let settings = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
-                if let Err(error) = outline.draw(settings, &mut glyph_pen) {
-                    if !outline_loss {
-                        outline_loss = true;
-                        losses.push(
-                            "text-outline-unavailable",
-                            format!(
-                                "glyph {glyph_id} in {} has no usable outline: {error}",
-                                face.label
-                            ),
-                        );
+                let (resolved, glyphs, run_advance) =
+                    shape_slice(shaper, run_text, Some(direction));
+                if !is_horizontal(resolved) {
+                    losses.push(
+                        "text-layout-unsupported",
+                        format!(
+                            "text run {:?} shapes as {resolved:?}; only horizontal runs are \
+                             rasterized",
+                            text.content
+                        ),
+                    );
+                    return None;
+                }
+                advance += run_advance * scale;
+                shaped_runs.push((run_text.to_string(), glyphs, run_advance));
+            }
+            let anchor_dx = anchor_shift(text.anchor, advance, para.level() % 2 == 1);
+            let baseline = line_index as f64 * line_advance;
+            let mut x = anchor_dx;
+            for (run_text, glyphs, run_advance) in shaped_runs {
+                pieces.push(PlacedPiece {
+                    glyphs,
+                    text: run_text,
+                    x,
+                    baseline,
+                });
+                x += run_advance * scale;
+            }
+            if advance > 0.0 {
+                decorations.push(DecorationSpan {
+                    x: anchor_dx,
+                    advance,
+                    baseline,
+                });
+            }
+        }
+        Some(())
+    }
+
+    /// Soft-wraps a run to `width` through the layout module's multi-run
+    /// paragraph layout (UAX #14 and kinsoku breaks, bidi reordering, line
+    /// alignment to the anchor), shapes each positioned run, and places it.
+    #[cfg(feature = "layout")]
+    #[allow(clippy::too_many_arguments)]
+    fn wrap_lines(
+        &self,
+        text: &TextDraw,
+        width: f64,
+        shaper: &rustybuzz::Face<'_>,
+        scale: f64,
+        pieces: &mut Vec<PlacedPiece>,
+        decorations: &mut Vec<DecorationSpan>,
+        losses: &mut LossReport,
+    ) -> Option<()> {
+        use crate::layout::paragraph::{self, LineAlign, ParagraphStyle, Run};
+        let run = Run::from_draw(text);
+        let mut style = ParagraphStyle::new(width);
+        style.breaks = self.breaks;
+        style.align = match text.anchor {
+            TextAnchor::Start => LineAlign::Start,
+            TextAnchor::Middle => LineAlign::Middle,
+            TextAnchor::End => LineAlign::End,
+        };
+        let mut measure = |_run: &Run, slice: &str| -> f64 {
+            let (_, _, advance) = shape_slice(shaper, slice, None);
+            advance * scale
+        };
+        let lines = paragraph::layout(std::slice::from_ref(&run), &style, &mut measure);
+        let first_baseline = lines.first().map_or(0.0, |line| line.baseline);
+        for line in &lines {
+            let baseline = line.baseline - first_baseline;
+            let rtl_paragraph = line.level % 2 == 1;
+            let local_origin = match text.anchor {
+                TextAnchor::Start => {
+                    if rtl_paragraph {
+                        -width
+                    } else {
+                        0.0
                     }
                 }
-            } else if !outline_loss {
-                outline_loss = true;
-                losses.push(
-                    "text-outline-unavailable",
-                    format!(
-                        "glyph {glyph_id} in {} has no usable vector outline",
-                        face.label
-                    ),
-                );
+                TextAnchor::Middle => -width / 2.0,
+                TextAnchor::End => {
+                    if rtl_paragraph {
+                        0.0
+                    } else {
+                        -width
+                    }
+                }
+            };
+            let mut first_x: Option<f64> = None;
+            for positioned in &line.runs {
+                let direction = if positioned.is_rtl() {
+                    rustybuzz::Direction::RightToLeft
+                } else {
+                    rustybuzz::Direction::LeftToRight
+                };
+                let (resolved, glyphs, _advance) =
+                    shape_slice(shaper, &positioned.text, Some(direction));
+                if !is_horizontal(resolved) {
+                    losses.push(
+                        "text-layout-unsupported",
+                        format!(
+                            "text run {:?} shapes as {resolved:?}; only horizontal runs are \
+                             rasterized",
+                            text.content
+                        ),
+                    );
+                    return None;
+                }
+                let x = local_origin + positioned.x;
+                first_x.get_or_insert(x);
+                pieces.push(PlacedPiece {
+                    glyphs,
+                    text: positioned.text.clone(),
+                    x,
+                    baseline,
+                });
             }
-            pen_font_units += f64::from(position.x_advance);
+            if let Some(first) = first_x {
+                decorations.push(DecorationSpan {
+                    x: first,
+                    advance: line.width,
+                    baseline,
+                });
+            }
         }
-
-        // Underline and strikeout span the run's advance in the same
-        // anchor-local frame as the glyphs.
-        if text.underline {
-            let (top, thickness) = decoration_vertical(
-                metrics.underline,
-                scale,
-                f64::from(units_per_em),
-                FALLBACK_UNDERLINE_OFFSET_EM,
-                FALLBACK_DECORATION_THICKNESS_EM,
-            );
-            push_decoration(&mut builder, anchor_dx, total_advance, top, thickness);
-        }
-        if text.strikeout {
-            let (top, thickness) = decoration_vertical(
-                metrics.strikeout,
-                scale,
-                f64::from(units_per_em),
-                FALLBACK_STRIKEOUT_OFFSET_EM,
-                FALLBACK_DECORATION_THICKNESS_EM,
-            );
-            push_decoration(&mut builder, anchor_dx, total_advance, top, thickness);
-        }
-
-        let path = builder.finish()?;
-        let baseline_y = match text.baseline {
-            BaselineMode::AtY => text.y,
-            BaselineMode::Raised => text.y + text.font_height * RAISED_BASELINE_FRACTION,
-        };
-        let radians = f64::from(text.rotation.unwrap_or(0)).to_radians();
-        let (sin, cos) = radians.sin_cos();
-        let transform = Transform::from_row(
-            cos as f32,
-            sin as f32,
-            -sin as f32,
-            cos as f32,
-            text.x as f32,
-            baseline_y as f32,
-        );
-        Some(TextLayout { path, transform })
+        Some(())
     }
 }
 

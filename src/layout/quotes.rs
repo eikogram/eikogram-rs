@@ -1,0 +1,198 @@
+//! Smart quotes: straight quotes typed into text become the language's
+//! quotation marks. The marks follow the language of the text at the caret.
+//!
+//! ```
+//! use eikogram::layout::quotes::{smart_quotes, QuoteStyle};
+//!
+//! let style = QuoteStyle::for_language("de");
+//! assert_eq!(smart_quotes("\"Ja\"", None, style), "„Ja“");
+//! ```
+//!
+//! Adapted from Photocraft's `craft-text` `quotes` module (MIT OR
+//! Apache-2.0); see the repository `NOTICE`. The language table is CLDR's
+//! `delimiters` data.
+
+/// A language's quotation marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuoteStyle {
+    /// The opening and closing marks a typed `"` becomes.
+    pub double: (char, char),
+    /// The opening and closing marks of a quotation inside a quotation, which
+    /// a typed `'` becomes where it opens one.
+    pub single: (char, char),
+    /// What a typed `'` after a letter becomes: the apostrophe (’ in every
+    /// language here), which also closes an English single quotation.
+    pub apostrophe: char,
+}
+
+impl QuoteStyle {
+    /// “English” and ‘English’.
+    pub const ENGLISH: QuoteStyle = QuoteStyle {
+        double: ('\u{201C}', '\u{201D}'),
+        single: ('\u{2018}', '\u{2019}'),
+        apostrophe: '\u{2019}',
+    };
+
+    /// „Deutsch“ and ‚Deutsch‘.
+    pub const GERMAN: QuoteStyle = QuoteStyle {
+        double: ('\u{201E}', '\u{201C}'),
+        single: ('\u{201A}', '\u{2018}'),
+        apostrophe: '\u{2019}',
+    };
+
+    /// «français» and «français» (CLDR's French marks; no spaces are inserted).
+    pub const FRENCH: QuoteStyle = QuoteStyle {
+        double: ('\u{00AB}', '\u{00BB}'),
+        single: ('\u{00AB}', '\u{00BB}'),
+        apostrophe: '\u{2019}',
+    };
+
+    /// 「日本語」 and 『日本語』.
+    pub const JAPANESE: QuoteStyle = QuoteStyle {
+        double: ('\u{300C}', '\u{300D}'),
+        single: ('\u{300E}', '\u{300F}'),
+        apostrophe: '\u{2019}',
+    };
+
+    /// The marks for a BCP 47 language tag (`"de"`, `"de-CH"`, `"fr-CA"`), by
+    /// its primary subtag, region where CLDR differs (`de-CH` uses «» and ‹›).
+    /// Unknown or empty tags give [`QuoteStyle::ENGLISH`].
+    ///
+    /// CLDR 49.0.0 (`cldr-misc-full/main/<locale>/delimiters.json`, resolved
+    /// with inheritance). The table is CLDR's `delimiters`
+    /// (quotationStart/End, alternateQuotationStart/End) for the languages
+    /// hypher hyphenates, Japanese, Chinese and Korean.
+    pub fn for_language(tag: &str) -> QuoteStyle {
+        let lower = tag.to_ascii_lowercase();
+        let mut parts = lower.split(['-', '_']);
+        let lang = parts.next().unwrap_or_default();
+        let rest: Vec<&str> = parts.collect();
+        let region = |r: &[&str]| rest.iter().any(|p| r.contains(p));
+        let q = |d: (char, char), s: (char, char)| QuoteStyle {
+            double: d,
+            single: s,
+            apostrophe: '\u{2019}',
+        };
+        match lang {
+            "de" if region(&["ch"]) => q(('\u{00AB}', '\u{00BB}'), ('\u{2039}', '\u{203A}')),
+            "de" => QuoteStyle::GERMAN,
+            "fr" if region(&["ch"]) => q(('\u{00AB}', '\u{00BB}'), ('\u{2039}', '\u{203A}')),
+            "fr" if region(&["ca"]) => q(('\u{00AB}', '\u{00BB}'), ('\u{201D}', '\u{201C}')),
+            "fr" => QuoteStyle::FRENCH,
+            "it" | "el" => q(('\u{00AB}', '\u{00BB}'), ('\u{201C}', '\u{201D}')),
+            "pt" if region(&["pt"]) => q(('\u{00AB}', '\u{00BB}'), ('\u{201C}', '\u{201D}')),
+            "ja" => QuoteStyle::JAPANESE,
+            "zh" if region(&["hant", "tw", "hk", "mo"]) => QuoteStyle::JAPANESE,
+            "cs" | "sk" | "sl" | "hr" | "et" | "is" => QuoteStyle::GERMAN,
+            "bg" | "lt" => q(('\u{201E}', '\u{201C}'), ('\u{201E}', '\u{201C}')),
+            "sr" => q(('\u{201E}', '\u{201D}'), ('\u{2019}', '\u{2019}')),
+            "ka" => q(('\u{201E}', '\u{201C}'), ('\u{00AB}', '\u{00BB}')),
+            "pl" | "ro" => q(('\u{201E}', '\u{201D}'), ('\u{00AB}', '\u{00BB}')),
+            "hu" => q(('\u{201E}', '\u{201D}'), ('\u{00BB}', '\u{00AB}')),
+            "ru" | "uk" | "be" => q(('\u{00AB}', '\u{00BB}'), ('\u{201E}', '\u{201C}')),
+            "kk" => q(('\u{00AB}', '\u{00BB}'), ('\u{201C}', '\u{201D}')),
+            "hy" => q(('\u{00AB}', '\u{00BB}'), ('\u{00AB}', '\u{00BB}')),
+            "sv" | "fi" => q(('\u{201D}', '\u{201D}'), ('\u{2019}', '\u{2019}')),
+            "nb" | "no" | "nn" => q(('\u{00AB}', '\u{00BB}'), ('\u{2018}', '\u{2019}')),
+            "nl" => q(('\u{2018}', '\u{2019}'), ('\u{2018}', '\u{2019}')),
+            "he" => q(('\u{201D}', '\u{201D}'), ('\u{2019}', '\u{2019}')),
+            "ar" => q(('\u{201D}', '\u{201C}'), ('\u{2019}', '\u{2018}')),
+            "fa" => q(('\u{00AB}', '\u{00BB}'), ('\u{2039}', '\u{203A}')),
+            // en, es, pt, da, lv, tr, ko, zh-Hans and unknown tags.
+            _ => QuoteStyle::ENGLISH,
+        }
+    }
+}
+
+/// `s` as typed after the character `prev` (the one before the caret, `None`
+/// at the start of the text), with straight quotes replaced: a quote opens
+/// after whitespace, an opening bracket or a dash (or at the start), and closes
+/// elsewhere; `'` after a letter is the apostrophe. Each converted character
+/// becomes `prev` for the next.
+pub fn smart_quotes(s: &str, mut prev: Option<char>, style: QuoteStyle) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let c = match c {
+            '"' if opens_quote(prev) => style.double.0,
+            '"' => style.double.1,
+            '\'' if opens_quote(prev) => style.single.0,
+            '\'' if prev.is_some_and(char::is_alphanumeric) => style.apostrophe,
+            '\'' => style.single.1,
+            _ => c,
+        };
+        out.push(c);
+        prev = Some(c);
+    }
+    out
+}
+
+fn opens_quote(prev: Option<char>) -> bool {
+    prev.is_none_or(|p| {
+        p.is_whitespace() || matches!(p, '(' | '[' | '{' | '-' | '\u{2013}' | '\u{2014}')
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn english_quotes_open_and_close_by_context() {
+        let style = QuoteStyle::ENGLISH;
+        assert_eq!(smart_quotes("\"Hello\"", None, style), "“Hello”");
+        assert_eq!(
+            smart_quotes("He said, \"Hello\" and 'bye'", None, style),
+            "He said, “Hello” and ‘bye’"
+        );
+        // A quote after whitespace, an opening bracket or a dash opens; a
+        // quote after a letter closes.
+        assert_eq!(smart_quotes("\"a\"", None, style), "“a”");
+        assert_eq!(smart_quotes("\"a\"", Some(' '), style), "“a”");
+        assert_eq!(smart_quotes("\"a\"", Some('('), style), "“a”");
+        assert_eq!(smart_quotes("\"a\"", Some('\u{2014}'), style), "“a”");
+        assert_eq!(smart_quotes("\"a\"", Some('x'), style), "”a”");
+        // An apostrophe after a letter, a closing quote elsewhere.
+        assert_eq!(smart_quotes("don't", None, style), "don’t");
+        assert_eq!(smart_quotes("'tis", Some(' '), style), "‘tis");
+    }
+
+    #[test]
+    fn language_styles_use_their_own_marks() {
+        assert_eq!(QuoteStyle::for_language("de"), QuoteStyle::GERMAN);
+        assert_eq!(
+            smart_quotes("\"Ja\"", None, QuoteStyle::for_language("de")),
+            "„Ja“"
+        );
+        assert_eq!(
+            smart_quotes("\"Oui\"", None, QuoteStyle::for_language("fr")),
+            "«Oui»"
+        );
+        assert_eq!(
+            QuoteStyle::for_language("de-CH").double,
+            ('\u{00AB}', '\u{00BB}')
+        );
+        assert_eq!(
+            QuoteStyle::for_language("fr_CA").single,
+            ('\u{201D}', '\u{201C}')
+        );
+        assert_eq!(QuoteStyle::for_language("ja"), QuoteStyle::JAPANESE);
+        assert_eq!(
+            smart_quotes("\"本\"", None, QuoteStyle::for_language("ja")),
+            "「本」"
+        );
+        assert_eq!(QuoteStyle::for_language("zh-Hant"), QuoteStyle::JAPANESE);
+        assert_eq!(QuoteStyle::for_language("zh-Hans"), QuoteStyle::ENGLISH);
+        assert_eq!(
+            QuoteStyle::for_language("ru").double,
+            ('\u{00AB}', '\u{00BB}')
+        );
+        assert_eq!(
+            QuoteStyle::for_language("sv").double,
+            ('\u{201D}', '\u{201D}')
+        );
+        // Unknown and empty tags fall back to English.
+        for tag in ["", "xx", "en-GB", "ko"] {
+            assert_eq!(QuoteStyle::for_language(tag), QuoteStyle::ENGLISH, "{tag}");
+        }
+    }
+}

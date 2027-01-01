@@ -30,6 +30,7 @@ names, no PostScript operators:
 | `tracing`  | the eikopixel → eikogram projection (`eikogram::tracing`), default off |
 | `gradients`| the gradient/alpha paint vocabulary (linear/radial gradient fills)     |
 | `diagnostics` | the diagnostics-v1 report model (`eikogram::diagnostics`)           |
+| `layout`   | text layout (`eikogram::layout`): UAX #14 + kinsoku line breaks, UAX #9 bidi, box/glue/penalty line breaking, smart quotes, multi-run paragraphs; with `raster`, bidirectional and wrapped raster text |
 
 ## Diagnostics
 
