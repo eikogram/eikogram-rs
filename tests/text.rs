@@ -3,6 +3,8 @@
 //! font selection, losses, and determinism.
 #![cfg(feature = "raster")]
 
+#[cfg(feature = "layout")]
+use eikogram::layout::segment::{Kinsoku, Options as SegmentOptions};
 use eikogram::raster::{rasterize, RasterOptions};
 #[cfg(feature = "gradients")]
 use eikogram::Fill;
@@ -17,6 +19,16 @@ use eikopixel::Surface;
 /// "H" advance 715 with ink x 90..625, y 0..700; underline offset -75,
 /// thickness 50; strikeout top 250, size 50.
 const FONT: &[u8] = include_bytes!("fixtures/abeezee-reg.ttf");
+
+/// Subsets of Noto Sans Hebrew, Noto Sans Arabic and Noto Sans CJK SC
+/// (each SIL Open Font License 1.1; see the matching `-OFL.txt` fixture)
+/// for the bidirectional, multilingual and CJK raster text tests.
+#[cfg(feature = "layout")]
+const HEBREW_FONT: &[u8] = include_bytes!("fixtures/noto-sans-hebrew-test.ttf");
+#[cfg(feature = "layout")]
+const ARABIC_FONT: &[u8] = include_bytes!("fixtures/noto-sans-arabic-test.ttf");
+#[cfg(feature = "layout")]
+const CJK_FONT: &[u8] = include_bytes!("fixtures/noto-sans-cjk-test.otf");
 
 const RED: Color = Color::new(255, 0, 0);
 const GREEN: Color = Color::new(0, 255, 0);
@@ -501,14 +513,306 @@ fn missing_glyph_is_reported() {
     assert!(report.entries()[0].detail.contains("U+4E2D"));
 }
 
+#[cfg(not(feature = "layout"))]
 #[test]
 fn right_to_left_layout_is_reported() {
-    // A Hebrew character resolves the run to right-to-left shaping; the
-    // rasterizer reports the unsupported layout instead of mirroring it.
+    // A Hebrew character resolves the run to right-to-left shaping; without
+    // the `layout` feature the rasterizer reports the unsupported layout
+    // instead of mirroring it.
     let drawing = text_drawing(text_draw("\u{05D0}", 10.0, 100.0, 100.0), 120.0, 150.0);
     let report = rasterize(&drawing, &with_font()).expect_err("RTL layout is loud");
     let codes: Vec<&str> = report.entries().iter().map(|e| e.code.as_str()).collect();
     assert_eq!(codes, vec!["text-layout-unsupported"]);
+}
+
+#[cfg(feature = "layout")]
+fn layout_draw(content: &str, face: &str, x: f64, y: f64, font_height: f64) -> TextDraw {
+    let mut draw = text_draw(content, x, y, font_height);
+    draw.face = Some(face.to_string());
+    draw
+}
+
+#[cfg(feature = "layout")]
+fn render_options(drawing: &Drawing, options: &RasterOptions) -> Surface {
+    rasterize(drawing, options).expect("faithful text raster")
+}
+
+#[cfg(feature = "layout")]
+#[test]
+fn right_to_left_text_renders_and_anchors_by_paragraph_direction() {
+    let options = RasterOptions::new(1.0).with_font(HEBREW_FONT);
+    // Start anchor in a right-to-left paragraph is the right edge: the Hebrew
+    // word ends at x = 100 and extends to the left.
+    let start = text_drawing(
+        layout_draw("שלום", "Noto Sans Hebrew", 100.0, 60.0, 40.0),
+        250.0,
+        100.0,
+    );
+    let start_surface = render_options(&start, &options);
+    let start_bounds = ink_bounds(&start_surface).expect("RTL start ink");
+    assert!(
+        start_bounds.2 <= 101,
+        "start anchor right edge: {start_bounds:?}"
+    );
+    assert!(
+        start_bounds.0 < 80 && start_bounds.2 > 40,
+        "RTL ink extent: {start_bounds:?}"
+    );
+
+    // End anchor in a right-to-left paragraph is the left edge: the word
+    // starts at x = 100 and extends to the right.
+    let mut end_draw = layout_draw("שלום", "Noto Sans Hebrew", 100.0, 60.0, 40.0);
+    end_draw.anchor = TextAnchor::End;
+    let end = text_drawing(end_draw, 250.0, 100.0);
+    let end_surface = render_options(&end, &options);
+    let end_bounds = ink_bounds(&end_surface).expect("RTL end ink");
+    assert!(end_bounds.0 >= 99, "end anchor left edge: {end_bounds:?}");
+    assert!(
+        end_bounds.0 > start_bounds.0 + 20,
+        "start and end anchors place the RTL word differently:          start {start_bounds:?}, end {end_bounds:?}"
+    );
+    // Only the placement differs: both have the same ink width.
+    assert_near(
+        f64::from(end_bounds.2 - end_bounds.0),
+        f64::from(start_bounds.2 - start_bounds.0),
+        2.0,
+        "RTL ink width",
+    );
+
+    // Middle anchors the word on x in either paragraph direction.
+    let mut middle_draw = layout_draw("שלום", "Noto Sans Hebrew", 125.0, 60.0, 40.0);
+    middle_draw.anchor = TextAnchor::Middle;
+    let middle = text_drawing(middle_draw, 250.0, 100.0);
+    let middle_surface = render_options(&middle, &options);
+    let middle_bounds = ink_bounds(&middle_surface).expect("RTL middle ink");
+    assert_near(
+        (f64::from(middle_bounds.0) + f64::from(middle_bounds.2)) / 2.0,
+        125.0,
+        2.0,
+        "middle anchor centre",
+    );
+}
+
+#[cfg(feature = "layout")]
+#[test]
+fn mixed_bidi_renders_digits_between_latin_and_the_right_to_left_word() {
+    let options = RasterOptions::new(1.0).with_font(HEBREW_FONT);
+    let full = render_options(
+        &text_drawing(
+            layout_draw("abc שלום 123", "Noto Sans Hebrew", 10.0, 60.0, 40.0),
+            500.0,
+            100.0,
+        ),
+        &options,
+    );
+    let bounds = ink_bounds(&full).expect("full ink");
+
+    // The Latin "abc" stays at the left, at the anchor.
+    let latin = render_options(
+        &text_drawing(
+            layout_draw("abc", "Noto Sans Hebrew", 10.0, 60.0, 40.0),
+            500.0,
+            100.0,
+        ),
+        &options,
+    );
+    let latin_bounds = ink_bounds(&latin).expect("latin ink");
+    assert_near(
+        f64::from(bounds.0),
+        f64::from(latin_bounds.0),
+        2.0,
+        "left edge matches the Latin run",
+    );
+
+    // The standalone "abc 123" run ends at its digits; the mixed run places
+    // the Hebrew word to the right of the digits (visual order: abc 123 םולש),
+    // so its ink extends past them by about a Hebrew word.
+    let latin_digits = render_options(
+        &text_drawing(
+            layout_draw("abc 123", "Noto Sans Hebrew", 10.0, 60.0, 40.0),
+            500.0,
+            100.0,
+        ),
+        &options,
+    );
+    let digits_bounds = ink_bounds(&latin_digits).expect("latin digits ink");
+    let hebrew = render_options(
+        &text_drawing(
+            layout_draw("שלום", "Noto Sans Hebrew", 10.0, 60.0, 40.0),
+            500.0,
+            100.0,
+        ),
+        &options,
+    );
+    let hebrew_bounds = ink_bounds(&hebrew).expect("hebrew ink");
+    let hebrew_width = f64::from(hebrew_bounds.2 - hebrew_bounds.0);
+    assert!(
+        f64::from(bounds.2) > f64::from(digits_bounds.2) + hebrew_width * 0.8,
+        "the RTL word follows the digits: full {bounds:?}, digits {digits_bounds:?},          Hebrew width {hebrew_width}"
+    );
+}
+
+#[cfg(feature = "layout")]
+#[test]
+fn arabic_paragraph_renders_with_mirrored_brackets() {
+    let options = RasterOptions::new(1.0).with_font(ARABIC_FONT);
+    // The upstream bidi vector: Arabic words around European digits and a
+    // Latin word in brackets. Renders right to left without a loss; Start in
+    // a right-to-left paragraph anchors the right edge at x = 480.
+    let drawing = text_drawing(
+        layout_draw(
+            "سنة 2024 (Retrait) فقط",
+            "Noto Sans Arabic",
+            480.0,
+            60.0,
+            28.0,
+        ),
+        500.0,
+        100.0,
+    );
+    let surface = render_options(&drawing, &options);
+    let bounds = ink_bounds(&surface).expect("Arabic ink");
+    assert!(
+        bounds.0 > 10 && bounds.0 < 250,
+        "the line extends left from its right anchor: {bounds:?}"
+    );
+    assert!(
+        bounds.2 <= 481 && bounds.2 > 450,
+        "start anchor right edge: {bounds:?}"
+    );
+    assert!(
+        bounds.1 < 50 && bounds.3 > 60 && bounds.3 < 80,
+        "baseline at y = 60 (with Arabic descenders): {bounds:?}"
+    );
+}
+
+#[cfg(feature = "layout")]
+#[test]
+fn mandatory_breaks_render_on_successive_lines() {
+    // With the layout feature a newline starts a new line 1.2 font heights
+    // below the previous baseline; the newline itself is not drawn.
+    let drawing = text_drawing(text_draw("H\nH", 10.0, 100.0, 100.0), 120.0, 360.0);
+    let surface = render(&drawing);
+    assert_solid(&surface, 24, 45, [255, 0, 0, 255]);
+    assert_blank(&surface, 24, 130);
+    assert_solid(&surface, 24, 165, [255, 0, 0, 255]);
+    assert_blank(&surface, 24, 100);
+    let (_, top, _, bottom) = ink_bounds(&surface).expect("two lines ink");
+    assert_near(f64::from(top), 30.0, 2.0, "first line top");
+    assert_near(f64::from(bottom), 220.0, 2.0, "second line bottom");
+
+    // An empty line between two newlines still advances: the second H's
+    // baseline is 100 + 2 * 120 = 340.
+    let drawing = text_drawing(text_draw("H\n\nH", 10.0, 100.0, 100.0), 120.0, 380.0);
+    let surface = render(&drawing);
+    assert_solid(&surface, 24, 45, [255, 0, 0, 255]);
+    assert_blank(&surface, 24, 165);
+    assert_solid(&surface, 24, 285, [255, 0, 0, 255]);
+    let (_, top, _, bottom) = ink_bounds(&surface).expect("blank-line ink");
+    assert_near(f64::from(top), 30.0, 2.0, "first line top");
+    assert_near(f64::from(bottom), 340.0, 2.0, "third line bottom");
+}
+
+#[cfg(feature = "layout")]
+#[test]
+fn text_wrap_wraps_lines_to_the_measure() {
+    // "H H" at font_height 100: the H advance is 71.5; wrapping at 100 puts
+    // one H per line, 120 apart, aligned to the anchor (Start: left at x=10).
+    let options = with_font().with_text_wrap(100.0);
+    let drawing = text_drawing(text_draw("H H", 10.0, 100.0, 100.0), 300.0, 320.0);
+    let wrapped = render_options(&drawing, &options);
+    assert_solid(&wrapped, 24, 45, [255, 0, 0, 255]);
+    assert_blank(&wrapped, 24, 130);
+    assert_solid(&wrapped, 24, 165, [255, 0, 0, 255]);
+    let (_, top, _, bottom) = ink_bounds(&wrapped).expect("wrapped ink");
+    assert_near(f64::from(top), 30.0, 2.0, "wrapped line 1 top");
+    assert_near(f64::from(bottom), 220.0, 2.0, "wrapped line 2 bottom");
+
+    // Without text_wrap the same run stays on one line.
+    let unwrapped = render(&drawing);
+    let (_, top, _, bottom) = ink_bounds(&unwrapped).expect("single line ink");
+    assert_near(f64::from(top), 30.0, 2.0, "unwrapped top");
+    assert_near(f64::from(bottom), 100.0, 2.0, "unwrapped bottom");
+
+    // Middle alignment centres each wrapped line on the anchor x.
+    let mut centered = text_draw("H H", 60.0, 100.0, 100.0);
+    centered.anchor = TextAnchor::Middle;
+    let centered = render_options(&text_drawing(centered, 300.0, 320.0), &options);
+    let (left, _, right, _) = ink_bounds(&centered).expect("centred ink");
+    assert_near(
+        (f64::from(left) + f64::from(right)) / 2.0,
+        60.0,
+        2.0,
+        "centred wrapped lines",
+    );
+}
+
+#[cfg(feature = "layout")]
+#[test]
+fn text_wrap_kinsoku_decides_cjk_line_starts() {
+    // Full-width CJK glyphs: 100 units per character at font_height 100. In a
+    // 200 measure, "アイァ": Hard kinsoku keeps the small kana ァ off the line
+    // start ("ア" / "イァ"); Soft and None let it start a line ("アイ" / "ァ").
+    let drawing = text_drawing(
+        layout_draw("アイァ", "Noto Sans CJK SC", 10.0, 100.0, 100.0),
+        350.0,
+        240.0,
+    );
+    let hard = RasterOptions::new(1.0)
+        .with_font(CJK_FONT)
+        .with_text_wrap(200.0);
+    let soft = RasterOptions::new(1.0)
+        .with_font(CJK_FONT)
+        .with_text_wrap(200.0)
+        .with_text_breaks(SegmentOptions {
+            kinsoku: Kinsoku::Soft,
+            ..SegmentOptions::default()
+        });
+    let none = RasterOptions::new(1.0)
+        .with_font(CJK_FONT)
+        .with_text_wrap(200.0)
+        .with_text_breaks(SegmentOptions {
+            kinsoku: Kinsoku::None,
+            ..SegmentOptions::default()
+        });
+    let first_line_right = |surface: &Surface| -> u32 {
+        let pixels = surface.rgba8_pixels().expect("pixels");
+        let mut right = 0;
+        for y in 0..120u32 {
+            for x in 0..surface.width {
+                let index = y as usize * surface.stride + x as usize * 4;
+                if pixels[index + 3] > 0 {
+                    right = right.max(x);
+                }
+            }
+        }
+        right
+    };
+    let hard_right = first_line_right(&render_options(&drawing, &hard));
+    let soft_right = first_line_right(&render_options(&drawing, &soft));
+    let none_right = first_line_right(&render_options(&drawing, &none));
+    assert!(
+        hard_right < 115,
+        "Hard kinsoku's first line holds only ア: {hard_right}"
+    );
+    assert!(
+        soft_right > 190 && none_right > 190,
+        "Soft and None fit アイ on the first line: soft {soft_right}, none {none_right}"
+    );
+}
+
+#[cfg(feature = "layout")]
+#[test]
+fn invalid_text_wrap_width_is_a_text_loss() {
+    let drawing = text_drawing(text_draw("H", 10.0, 100.0, 100.0), 100.0, 150.0);
+    for width in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+        let options = RasterOptions::new(1.0)
+            .with_font(FONT)
+            .with_text_wrap(width);
+        let report = rasterize(&drawing, &options).expect_err("invalid wrap width is loud");
+        let codes: Vec<&str> = report.entries().iter().map(|e| e.code.as_str()).collect();
+        assert_eq!(codes, vec!["text"], "width {width}");
+    }
 }
 
 #[test]

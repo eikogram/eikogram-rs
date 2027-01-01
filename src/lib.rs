@@ -92,6 +92,19 @@
 //! default so model-only consumers keep the crate's zero-dependency
 //! footprint.
 //!
+//! The optional `layout` feature carries the text layout module
+//! ([`layout`]): UAX #14 line-break opportunities with JLREQ/CLREQ kinsoku,
+//! Korean word rules, Indic akshara breaks and mandatory breaks
+//! ([`layout::segment`]); UAX #9 bidirectional levels, line reordering and
+//! mirroring ([`layout::bidi`]); Knuth–Plass box/glue/penalty line breaking
+//! ([`layout::linebreak`]); smart quotes ([`layout::quotes`]); and a
+//! multi-run paragraph API ([`layout::paragraph`]). With `raster` also
+//! enabled, rasterized text runs are laid out through this module
+//! (bidirectional runs, mandatory line breaks, and the
+//! [`raster::RasterOptions::text_wrap`] soft-wrap measure). The feature is
+//! off by default so model-only consumers keep the crate's zero-dependency
+//! footprint.
+//!
 //! ## Boundaries
 //!
 //! Pure data; deterministic construction; zero format concepts. EMF mapping
@@ -103,6 +116,8 @@
 pub mod diagnostics;
 pub mod drawing;
 pub mod geometry;
+#[cfg(feature = "layout")]
+pub mod layout;
 pub mod paint;
 pub mod projection;
 pub mod raster;

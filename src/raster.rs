@@ -56,6 +56,18 @@ pub struct RasterOptions {
     /// supplied, a run selects its face by family name (see
     /// [`RasterOptions::with_font`]).
     pub fonts: Vec<Vec<u8>>,
+    /// Soft-wrap width for rasterized text runs, in drawing units. `None`
+    /// (the default) lays each run out on one line per mandatory break
+    /// (newline); a positive finite width wraps lines to that measure with
+    /// UAX #14 line breaks and kinsoku, aligning them to the run's anchor.
+    /// Requires the `layout` feature.
+    #[cfg(feature = "layout")]
+    pub text_wrap: Option<f64>,
+    /// Line-break options for rasterized text runs: JLREQ/CLREQ kinsoku and
+    /// the Korean word setting (see [`crate::layout::segment::Options`]).
+    /// Requires the `layout` feature.
+    #[cfg(feature = "layout")]
+    pub text_breaks: crate::layout::segment::Options,
 }
 
 #[cfg(feature = "raster")]
@@ -65,6 +77,10 @@ impl Default for RasterOptions {
             scale: 1.0,
             background: None,
             fonts: Vec::new(),
+            #[cfg(feature = "layout")]
+            text_wrap: None,
+            #[cfg(feature = "layout")]
+            text_breaks: crate::layout::segment::Options::default(),
         }
     }
 }
@@ -79,7 +95,31 @@ impl RasterOptions {
             scale,
             background: None,
             fonts: Vec::new(),
+            #[cfg(feature = "layout")]
+            text_wrap: None,
+            #[cfg(feature = "layout")]
+            text_breaks: crate::layout::segment::Options::default(),
         }
+    }
+
+    /// Sets the soft-wrap width for rasterized text runs, in drawing units:
+    /// lines wrap to this measure with UAX #14 line breaks and the configured
+    /// kinsoku ([`RasterOptions::text_breaks`]). Requires the `layout`
+    /// feature.
+    #[cfg(feature = "layout")]
+    #[must_use]
+    pub fn with_text_wrap(mut self, width: f64) -> Self {
+        self.text_wrap = Some(width);
+        self
+    }
+
+    /// Sets the line-break options for rasterized text runs (kinsoku rules
+    /// and the Korean word setting). Requires the `layout` feature.
+    #[cfg(feature = "layout")]
+    #[must_use]
+    pub fn with_text_breaks(mut self, breaks: crate::layout::segment::Options) -> Self {
+        self.text_breaks = breaks;
+        self
     }
 
     /// Sets the background to a straight-alpha RGBA colour.
@@ -158,8 +198,12 @@ impl RasterOptions {
 ///   (`(x, baseline_y)`, clockwise-positive in the y-down output space).
 ///   Underline and strikeout are drawn as filled rectangles spanning the
 ///   advance from the font's `post`/`OS/2` decoration metrics (with
-///   documented fallbacks). Transforms, clips, masks, and state apply as for
-///   any other draw; fill opacity and run opacity scale the text alpha
+///   documented fallbacks). With the `layout` feature also enabled, runs are
+///   laid out with UAX #9 bidirectional levels (right-to-left and mixed runs
+///   render instead of recording `text-layout-unsupported`), mandatory
+///   breaks start new lines, and `RasterOptions::text_wrap` soft-wraps lines
+///   with UAX #14 and kinsoku. Transforms, clips, masks, and state apply as
+///   for any other draw; fill opacity and run opacity scale the text alpha
 ///   under the `gradients` feature. With no supplied fonts a text run keeps
 ///   the `text` loss;
 /// * **state** — transform groups, state push/pop, the canvas preamble
@@ -183,8 +227,9 @@ impl RasterOptions {
 /// supplied font blob could not be parsed), `text-font-substituted` (the
 /// requested family is not supplied; the first usable face was used),
 /// `text-missing-glyph` (the selected font has no glyph for a character),
-/// `text-layout-unsupported` (a non-left-to-right or vertical run), and
-/// `text-outline-unavailable` (a shaped glyph has no usable vector outline).
+/// `text-layout-unsupported` (a vertical run, and without `layout` a
+/// right-to-left one), and `text-outline-unavailable` (a shaped glyph has no
+/// usable vector outline).
 /// Per the eikogram projection contract, a non-empty report is answered
 /// as `Err` (faithful or loud).
 ///
