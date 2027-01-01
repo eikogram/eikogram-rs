@@ -3,10 +3,12 @@
 #![cfg(all(feature = "tracing", feature = "raster"))]
 
 use eikogram::raster::{rasterize, RasterOptions};
-use eikogram::tracing::{trace, FromSurface, TracingOptions};
+use eikogram::tracing::{
+    trace, FromSurface, TracingMethod, TracingMode, TracingOptions, TracingPalette, TracingPreset,
+};
 use eikogram::{
     Canvas, Color, CoordJoin, Draw, DrawBody, Drawing, Fill, FillStyle, Item, PathDraw,
-    PathGeometry, PathPaint, Preamble, Segment, ShapeDraw, ShapeKind,
+    PathGeometry, PathPaint, Preamble, Segment, ShapeDraw, ShapeKind, Stroke, Width,
 };
 use eikopixel::{ColorType, PaletteEntry, Surface};
 
@@ -732,4 +734,675 @@ fn from_surface_trait_matches_trace() {
     let via_trait = Drawing::from_surface(&surface, &options).expect("trait trace");
     let via_fn = trace(&surface, &options).expect("free trace");
     assert_eq!(via_trait, via_fn);
+}
+
+// ---------------------------------------------------------------------------
+// Enhanced tracing pipeline (craft-trace adoption, eikogram/eikogram-rs#10)
+// ---------------------------------------------------------------------------
+
+fn surface_from_drawing(drawing: &Drawing, background: Option<[u8; 4]>) -> Surface {
+    let options = RasterOptions {
+        scale: 1.0,
+        background,
+        fonts: Vec::new(),
+    };
+    rasterize(drawing, &options).expect("faithful raster")
+}
+
+fn all_items(drawing: &Drawing) -> impl Iterator<Item = &Draw> {
+    drawing.items.iter().filter_map(|item| match item {
+        Item::Draw(draw) => Some(draw),
+        _ => None,
+    })
+}
+
+fn segment_kinds(drawing: &Drawing) -> Vec<&'static str> {
+    all_items(drawing)
+        .flat_map(|draw| match &draw.body {
+            DrawBody::Path(path) => path
+                .geometry
+                .segments
+                .iter()
+                .map(|segment| match segment {
+                    Segment::MoveTo { .. } => "M",
+                    Segment::LineTo { .. } => "L",
+                    Segment::CubicTo { .. } => "C",
+                    Segment::ArcTo { .. } => "A",
+                    Segment::Close => "Z",
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+fn stroke_widths(drawing: &Drawing) -> Vec<f64> {
+    all_items(drawing)
+        .filter_map(|draw| match &draw.paint.stroke {
+            Some(Stroke::Solid {
+                width: Width::Scaled(value),
+                ..
+            }) => Some(*value),
+            _ => None,
+        })
+        .collect()
+}
+
+fn fill_colours_owned(drawing: &Drawing) -> Vec<[u8; 3]> {
+    all_items(drawing)
+        .filter_map(|draw| match draw.paint.fill.as_ref()?.style {
+            FillStyle::Solid { color } => Some([color.red, color.green, color.blue]),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The default tracing options and behaviour are those of eikogram 0.1.x: the exact
+/// pixel-region pipeline that claricle's PNG/DIB -> vector lane relies on.
+#[test]
+fn claricle_default_tracing_compatibility() {
+    // The 8x6 rectangle from claricle's tracing lane: red at x 1..5, y 1..4 on transparent.
+    let mut pixels = vec![[0u8, 0, 0, 0]; 8 * 6];
+    for y in 1..4 {
+        for x in 1..5 {
+            pixels[y * 8 + x] = [255, 0, 0, 255];
+        }
+    }
+    let surface = rgba_surface(8, 6, &pixels);
+
+    let options = TracingOptions::new();
+    assert_eq!(options.mode, TracingMode::Exact);
+    assert_eq!(options.palette, TracingPalette::Exact);
+    assert_eq!(options.method, TracingMethod::Abutting);
+    assert_eq!(options.noise, 0);
+    assert_eq!(options.threshold, 128);
+    assert_eq!(options.max_colors, None);
+    assert_eq!(options.simplify_tolerance, 0.0);
+    assert_eq!(options.alpha_threshold, 0);
+    assert_eq!(options, TracingOptions::default());
+    assert_eq!(TracingOptions::preset(TracingPreset::Exact), options);
+
+    let (traced, report) = trace(&surface, &options).expect("trace succeeds");
+    assert!(report.is_faithful(), "unexpected losses: {report}");
+    assert_eq!(traced.canvas.width, 8.0);
+    assert_eq!(traced.canvas.height, 6.0);
+    assert_eq!(traced.canvas.scale, 1);
+    assert_eq!(fill_colours(&traced), vec![FillStyle::Solid { color: RED }]);
+    // One region, one contour, one filled path draw on the pixel grid.
+    assert_eq!(traced.items.len(), 1);
+    assert_eq!(segment_kinds(&traced), vec!["M", "L", "L", "L", "Z"]);
+    let DrawBody::Path(path) = &all_items(&traced).next().unwrap().body else {
+        panic!("expected a path");
+    };
+    // Every vertex is on the pixel grid (exact boundary, no curve fitting).
+    for segment in &path.geometry.segments {
+        match segment {
+            Segment::MoveTo { x, y } | Segment::LineTo { x, y } => {
+                assert!(x.fract() == 0.0 && y.fract() == 0.0);
+            }
+            Segment::Close => {}
+            other => panic!("unexpected segment {other:?}"),
+        }
+    }
+    // It covers exactly the rectangle's 12 pixels.
+    let rerasterized = rasterize_ok(&traced);
+    assert_surfaces_equal(&rerasterized, &surface);
+
+    // The default 8x6 rectangle is traced the same through the FromSurface trait.
+    let (via_trait, trait_report) = Drawing::from_surface(&surface, &options).expect("trait trace");
+    assert_eq!(via_trait, traced);
+    assert_eq!(trait_report, report);
+}
+
+#[test]
+fn enhanced_colour_mode_preserves_exact_flat_colours() {
+    // Two opaque colours split down the middle: exact palette, no quantisation loss.
+    let (w, h) = (12u32, 8u32);
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            pixels.push(if x < 6 {
+                [255u8, 0, 0, 255]
+            } else {
+                [0u8, 0, 255, 255]
+            });
+        }
+    }
+    let surface = rgba_surface(w, h, &pixels);
+    let options = TracingOptions::new()
+        .with_mode(TracingMode::Color)
+        .with_palette(TracingPalette::Exact);
+    let (traced, report) = trace(&surface, &options).expect("trace succeeds");
+    assert!(
+        !loss_codes(&report).contains(&"color-quantization"),
+        "{report}"
+    );
+    let fills = fill_colours_owned(&traced);
+    assert!(
+        fills.contains(&[255, 0, 0]) && fills.contains(&[0, 0, 255]),
+        "{fills:?}"
+    );
+    // Both shapes are fitted with the internal curve fitter: the seam is shared, so every
+    // pixel is covered (its alpha is positive; a sub-pixel seam is anti-aliased by the renderer).
+    let rerasterized = rasterize_ok(&traced);
+    let out = rerasterized.rgba8_pixels().expect("RGBA-8");
+    assert!(out.as_chunks::<4>().0.iter().all(|p| p[3] > 0));
+    assert_eq!(pixel(&rerasterized, 2, 4), [255, 0, 0, 255]);
+    assert_eq!(pixel(&rerasterized, 9, 4), [0, 0, 255, 255]);
+    // Deterministic.
+    let (again, again_report) = trace(&surface, &options).expect("trace succeeds");
+    assert_eq!(traced, again);
+    assert_eq!(report, again_report);
+}
+
+#[test]
+fn enhanced_subpixel_antialiased_ellipse_keeps_coverage() {
+    let mut drawing = Drawing::new(canvas(20.0, 20.0));
+    drawing
+        .items
+        .push(Item::Draw(ellipse_draw(10.0, 10.0, 7.0, 5.0, GREEN)));
+    let surface = rasterize_ok(&drawing);
+
+    let options = TracingOptions::new()
+        .with_mode(TracingMode::Color)
+        .with_palette(TracingPalette::Exact);
+    let (traced, report) = trace(&surface, &options).expect("trace succeeds");
+    let codes = loss_codes(&report);
+    assert!(codes.contains(&"partial-alpha"), "{report}");
+    // The fitted boundary is curved (cubic Béziers), not a pixel staircase.
+    let kinds = segment_kinds(&traced);
+    assert!(kinds.contains(&"C"), "{kinds:?}");
+    let rerasterized = rasterize_ok(&traced);
+    let original_coverage = coverage(&surface);
+    let traced_coverage = coverage(&rerasterized);
+    let relative = (traced_coverage - original_coverage).abs() / original_coverage;
+    assert!(
+        relative < 0.10,
+        "coverage drifted: {original_coverage} vs {traced_coverage}"
+    );
+    let (left, top, right, bottom) = bbox(&surface);
+    let (tl, tt, tr, tb) = bbox(&rerasterized);
+    assert!(tl.abs_diff(left) <= 1 && tt.abs_diff(top) <= 1);
+    assert!(tr.abs_diff(right) <= 1 && tb.abs_diff(bottom) <= 1);
+    // Every foreground pixel is still green.
+    let traced_pixels = rerasterized.rgba8_pixels().expect("RGBA-8");
+    assert!(traced_pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] > 0)
+        .all(|p| p[1] == 255 && p[0] == 0 && p[2] == 0));
+}
+
+#[test]
+fn enhanced_black_and_white_thresholds_and_ignores_white() {
+    // A black disc on an opaque white background.
+    let mut drawing = Drawing::new(canvas(32.0, 32.0));
+    drawing.items.push(Item::Draw(ellipse_draw(
+        16.0,
+        16.0,
+        9.0,
+        9.0,
+        Color::new(0, 0, 0),
+    )));
+    let surface = surface_from_drawing(&drawing, Some([255, 255, 255, 255]));
+
+    let options = TracingOptions::preset(TracingPreset::BlackAndWhiteLogo);
+    assert_eq!(options.mode, TracingMode::BlackAndWhite);
+    let (traced, report) = trace(&surface, &options).expect("trace succeeds");
+    let codes = loss_codes(&report);
+    assert!(codes.contains(&"thresholded"), "{report}");
+    let fills = fill_colours_owned(&traced);
+    assert_eq!(fills, vec![[0, 0, 0]], "only the black shape is traced");
+    assert!(segment_kinds(&traced).contains(&"C"), "curved fit");
+    // The traced disc covers roughly the original ink disc.
+    let rerasterized = rasterize_ok(&traced);
+    let (left, top, right, bottom) = bbox(&rerasterized);
+    assert!(
+        left >= 6 && right <= 25 && top >= 6 && bottom <= 25,
+        "{left} {top} {right} {bottom}"
+    );
+    assert_eq!(pixel(&rerasterized, 16, 16), [0, 0, 0, 255]);
+    assert_eq!(pixel(&rerasterized, 1, 1), [0, 0, 0, 0]);
+}
+
+#[test]
+fn enhanced_grayscale_kmeans_and_overlapping_request_are_loud() {
+    // Three gray bands.
+    let (w, h) = (18u32, 6u32);
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            let v = match x {
+                0..6 => 40u8,
+                6..12 => 128,
+                _ => 230,
+            };
+            pixels.push([v, v, v, 255]);
+        }
+    }
+    let surface = rgba_surface(w, h, &pixels);
+    let options = TracingOptions::preset(TracingPreset::ShadesOfGray)
+        .with_colors(2)
+        .with_noise(0);
+    let (traced, report) = trace(&surface, &options).expect("trace succeeds");
+    let codes = loss_codes(&report);
+    assert!(codes.contains(&"grayscale"), "{report}");
+    assert!(codes.contains(&"overlap-flattened"), "{report}");
+    let fills = fill_colours_owned(&traced);
+    assert!(
+        fills.iter().all(|c| c[0] == c[1] && c[1] == c[2]),
+        "{fills:?}"
+    );
+    assert!(fills.len() <= 2, "{fills:?}");
+    let rerasterized = rasterize_ok(&traced);
+    let out = rerasterized.rgba8_pixels().expect("RGBA-8");
+    assert!(out.as_chunks::<4>().0.iter().all(|p| p[3] > 0));
+}
+
+#[test]
+fn enhanced_limited_palette_is_loud_and_bounded() {
+    // 20 colour stripes: more colours than the 6 the palette allows.
+    let (w, h) = (40u32, 8u32);
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            let band = x / 2;
+            pixels.push([
+                (band * 12) as u8,
+                (255 - band * 12) as u8,
+                ((band * 37) % 256) as u8,
+                255,
+            ]);
+        }
+    }
+    let surface = rgba_surface(w, h, &pixels);
+    let options = TracingOptions::preset(TracingPreset::SixColors).with_noise(0);
+    let (traced, report) = trace(&surface, &options).expect("trace succeeds");
+    let codes = loss_codes(&report);
+    assert!(codes.contains(&"color-quantization"), "{report}");
+    let fills = fill_colours_owned(&traced);
+    let mut distinct = fills.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert!(distinct.len() <= 6, "{} distinct fills", distinct.len());
+    let rerasterized = rasterize_ok(&traced);
+    let out = rerasterized.rgba8_pixels().expect("RGBA-8");
+    assert!(out.as_chunks::<4>().0.iter().all(|p| p[3] > 0));
+}
+
+#[test]
+fn enhanced_auto_colour_keeps_flat_art_colours() {
+    // Four flat quadrants: red, green, blue, yellow.
+    let (w, h) = (40u32, 40u32);
+    let colours = [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]];
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            let i = (x >= 20) as usize + (2 * (0..h).len() / 40);
+            let _ = i;
+            let c = colours[((_y >= 20) as usize) * 2 + (x >= 20) as usize];
+            pixels.push([c[0], c[1], c[2], 255]);
+        }
+    }
+    let surface = rgba_surface(w, h, &pixels);
+    let options = TracingOptions::preset(TracingPreset::AutoColor).with_noise(0);
+    let (traced, report) = trace(&surface, &options).expect("trace succeeds");
+    assert!(
+        !loss_codes(&report).contains(&"color-quantization"),
+        "{report}"
+    );
+    let fills = fill_colours_owned(&traced);
+    for c in colours {
+        assert!(fills.contains(&c), "missing {c:?} in {fills:?}");
+    }
+    let rerasterized = rasterize_ok(&traced);
+    let out = rerasterized.rgba8_pixels().expect("RGBA-8");
+    assert!(out.as_chunks::<4>().0.iter().all(|p| p[3] > 0));
+    assert_eq!(pixel(&rerasterized, 5, 5), [255, 0, 0, 255]);
+    assert_eq!(pixel(&rerasterized, 35, 5), [0, 255, 0, 255]);
+    assert_eq!(pixel(&rerasterized, 5, 35), [0, 0, 255, 255]);
+    assert_eq!(pixel(&rerasterized, 35, 35), [255, 255, 0, 255]);
+}
+
+#[test]
+fn enhanced_document_library_swatches_are_used_exactly() {
+    let (w, h) = (12u32, 4u32);
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            if x < 4 {
+                pixels.push([250u8, 12, 8, 255]);
+            } else if x < 8 {
+                pixels.push([10u8, 8, 240, 255]);
+            } else {
+                pixels.push([200u8, 20, 180, 255]);
+            }
+        }
+    }
+    let surface = rgba_surface(w, h, &pixels);
+    let swatches = vec![[255u8, 0, 0], [0, 0, 255]];
+    let options = TracingOptions::new()
+        .with_mode(TracingMode::Color)
+        .with_palette(TracingPalette::DocumentLibrary)
+        .with_swatches(swatches.clone());
+    let (traced, report) = trace(&surface, &options).expect("trace succeeds");
+    assert!(
+        loss_codes(&report).contains(&"color-quantization"),
+        "{report}"
+    );
+    let fills = fill_colours_owned(&traced);
+    let mut distinct = fills.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let mut expected = swatches.clone();
+    expected.sort_unstable();
+    assert_eq!(distinct, expected);
+}
+
+#[test]
+fn enhanced_noise_removal_filters_a_speck_loudly() {
+    // A one-pixel black speck on opaque white.
+    let (w, h) = (8u32, 8u32);
+    let mut pixels = vec![[255u8, 255, 255, 255]; (w * h) as usize];
+    pixels[4 * 8 + 3] = [0, 0, 0, 255];
+    let surface = rgba_surface(w, h, &pixels);
+    let base = TracingOptions::new()
+        .with_mode(TracingMode::BlackAndWhite)
+        .with_ignore_white(true);
+
+    let (kept, kept_report) = trace(&surface, &base).expect("trace succeeds");
+    assert_eq!(kept.items.len(), 1, "{kept_report}");
+    assert!(loss_codes(&kept_report).contains(&"thresholded"));
+
+    let cleaned = base.clone().with_noise(2);
+    let (traced, report) = trace(&surface, &cleaned).expect("trace succeeds");
+    assert!(
+        traced.items.is_empty(),
+        "the speck is merged into the white ground"
+    );
+    assert!(loss_codes(&report).contains(&"noise-removal"), "{report}");
+}
+
+#[test]
+fn enhanced_shape_recognition_emits_exact_rectangle_and_arc_ellipse() {
+    // A square, rasterized anti-aliased on white.
+    let mut square = Drawing::new(canvas(32.0, 32.0));
+    square
+        .items
+        .push(Item::Draw(rect_draw(8.0, 8.0, 16.0, 16.0, RED)));
+    let surface = surface_from_drawing(&square, Some([255, 255, 255, 255]));
+    let options = TracingOptions::new()
+        .with_mode(TracingMode::Color)
+        .with_palette(TracingPalette::Automatic)
+        .with_noise(0)
+        .with_shapes(true);
+    let (traced, report) = trace(&surface, &options).expect("trace succeeds");
+    assert!(
+        !loss_codes(&report).contains(&"color-quantization"),
+        "{report}"
+    );
+    // The red rectangle becomes a rectangle: four straight sides, no curves.
+    let red: Vec<&Draw> = all_items(&traced)
+        .filter(|d| matches!(d.paint.fill.as_ref().map(|f| &f.style), Some(FillStyle::Solid { color }) if *color == RED))
+        .collect();
+    assert_eq!(red.len(), 1);
+    let DrawBody::Path(path) = &red[0].body else {
+        panic!("expected path")
+    };
+    assert_eq!(
+        path.geometry
+            .segments
+            .iter()
+            .filter(|s| matches!(s, Segment::CubicTo { .. } | Segment::ArcTo { .. }))
+            .count(),
+        0,
+        "rectangle emitted with straight lines"
+    );
+    assert_eq!(
+        path.geometry
+            .segments
+            .iter()
+            .filter(|s| matches!(s, Segment::LineTo { .. }))
+            .count(),
+        3
+    );
+
+    // A disc: shape recognition emits ArcTo segments.
+    let mut disc = Drawing::new(canvas(32.0, 32.0));
+    disc.items
+        .push(Item::Draw(ellipse_draw(16.0, 16.0, 10.0, 10.0, GREEN)));
+    let surface = surface_from_drawing(&disc, Some([255, 255, 255, 255]));
+    let green_options = options.with_palette(TracingPalette::Exact);
+    let (traced, _report) = trace(&surface, &green_options).expect("trace succeeds");
+    let green_draws: Vec<&Draw> = all_items(&traced)
+        .filter(|d| matches!(d.paint.fill.as_ref().map(|f| &f.style), Some(FillStyle::Solid { color }) if *color == GREEN))
+        .collect();
+    assert_eq!(green_draws.len(), 1);
+    let DrawBody::Path(path) = &green_draws[0].body else {
+        panic!("expected path")
+    };
+    let arcs = path
+        .geometry
+        .segments
+        .iter()
+        .filter(|s| matches!(s, Segment::ArcTo { .. }))
+        .count();
+    assert_eq!(
+        arcs, 4,
+        "disc emitted as four quarter arcs: {:?}",
+        path.geometry.segments
+    );
+    // The circle's geometry stays within a pixel of the raster's disc.
+    let rerasterized = rasterize_ok(&traced);
+    assert_eq!(pixel(&rerasterized, 16, 16), [0, 255, 0, 255]);
+    assert_eq!(pixel(&rerasterized, 16, 1), [255, 255, 255, 255]);
+    let original_coverage = coverage(&surface);
+    let traced_coverage = coverage(&rerasterized);
+    assert!((traced_coverage - original_coverage).abs() / original_coverage < 0.05);
+}
+
+#[test]
+fn enhanced_centreline_outline_traces_a_line_as_a_stroke() {
+    // A 3-pixel-thick black horizontal line on opaque white.
+    let (w, h) = (40u32, 12u32);
+    let mut pixels = vec![[255u8, 255, 255, 255]; (w * h) as usize];
+    for y in 4..7 {
+        for x in 4..36 {
+            pixels[(y * w + x) as usize] = [0, 0, 0, 255];
+        }
+    }
+    let surface = rgba_surface(w, h, &pixels);
+    let options = TracingOptions::preset(TracingPreset::Outline);
+    assert!(options.strokes && !options.fills);
+    let (traced, report) = trace(&surface, &options).expect("trace succeeds");
+    assert!(loss_codes(&report).contains(&"thresholded"), "{report}");
+    let widths = stroke_widths(&traced);
+    assert!(!widths.is_empty(), "expected a stroked centre line");
+    assert!(
+        widths.iter().any(|w| (w - 3.0).abs() < 1.0),
+        "stroke width near the line's 3 px: {widths:?}"
+    );
+    let stroked: Vec<&Draw> = all_items(&traced)
+        .filter(|d| d.paint.stroke.is_some())
+        .collect();
+    assert!(
+        stroked.iter().all(|d| d.paint.fill.is_none()),
+        "outline only"
+    );
+    // The centre line runs horizontally near y = 5.5, across most of the ink.
+    let mut xs: Vec<f64> = vec![];
+    let mut ys: Vec<f64> = vec![];
+    for draw in &stroked {
+        let DrawBody::Path(path) = &draw.body else {
+            continue;
+        };
+        for segment in &path.geometry.segments {
+            match *segment {
+                Segment::MoveTo { x, y } | Segment::LineTo { x, y } => {
+                    xs.push(x);
+                    ys.push(y);
+                }
+                Segment::CubicTo { x, y, .. } | Segment::ArcTo { x, y, .. } => {
+                    xs.push(x);
+                    ys.push(y);
+                }
+                Segment::Close => {}
+            }
+        }
+    }
+    assert!(ys.iter().all(|y| (y - 5.5).abs() < 1.0), "{ys:?}");
+    let lo = xs.iter().cloned().fold(f64::MAX, f64::min);
+    let hi = xs.iter().cloned().fold(f64::MIN, f64::max);
+    assert!(hi - lo > 25.0, "line spans {lo}..{hi}");
+}
+
+#[test]
+fn enhanced_noise_and_preset_determinism_and_bounds() {
+    // A small multi-colour image with a speck; trace the same preset twice, expect identical output.
+    let (w, h) = (24u32, 24u32);
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let c = match (x < 12, y < 12) {
+                (true, true) => [200u8, 40, 40, 255],
+                (false, true) => [40u8, 170, 60, 255],
+                (true, false) => [40u8, 60, 200, 255],
+                (false, false) => [230u8, 210, 40, 255],
+            };
+            pixels.push(c);
+        }
+    }
+    for y in 4..6 {
+        for x in 4..6 {
+            pixels[(y * w + x) as usize] = [10, 10, 10, 255];
+        }
+    }
+    let surface = rgba_surface(w, h, &pixels);
+    for preset in TracingPreset::ALL {
+        let options = TracingOptions::preset(preset);
+        let (a, report_a) = trace(&surface, &options).expect("preset traces");
+        let (b, report_b) = trace(&surface, &options).expect("preset traces");
+        assert_eq!(a, b, "preset {} not deterministic", preset.name());
+        assert_eq!(
+            report_a,
+            report_b,
+            "preset {} report not deterministic",
+            preset.name()
+        );
+        assert_eq!(a.canvas.width, 24.0);
+        assert_eq!(a.canvas.height, 24.0);
+        assert_eq!(TracingPreset::from_name(preset.name()), Some(preset));
+    }
+    // Every preset has a name that round-trips (case-insensitive, brackets ignored).
+    assert_eq!(
+        TracingPreset::from_name("[6 colors]"),
+        Some(TracingPreset::SixColors)
+    );
+    assert_eq!(TracingPreset::from_name("nope"), None);
+
+    // Budgets are loud in the enhanced pipeline too.
+    let options = TracingOptions::new()
+        .with_mode(TracingMode::Color)
+        .with_palette(TracingPalette::Exact)
+        .with_noise(0)
+        .with_colors(2);
+    let tiny = TracingOptions {
+        max_contours: 1,
+        ..options.clone()
+    };
+    let (traced, report) = trace(&surface, &tiny).expect("trace succeeds");
+    assert!(traced.items.len() <= 1);
+    assert!(loss_codes(&report).contains(&"polygon-limit"), "{report}");
+    let tiny = TracingOptions {
+        max_vertices: 2,
+        ..options
+    };
+    let (traced, report) = trace(&surface, &tiny).expect("trace succeeds");
+    assert!(traced.items.is_empty());
+    assert!(loss_codes(&report).contains(&"vertex-limit"), "{report}");
+}
+
+#[test]
+fn enhanced_options_are_validated() {
+    let surface = rgba_surface(2, 1, &[[255, 0, 0, 255], [0, 255, 0, 255]]);
+    let mode = |options: TracingOptions| trace(&surface, &options).expect_err("invalid options");
+    assert_eq!(
+        mode(
+            TracingOptions::new()
+                .with_mode(TracingMode::Color)
+                .with_paths(f64::NAN)
+        )
+        .code,
+        "invalid-options"
+    );
+    assert_eq!(
+        mode(
+            TracingOptions::new()
+                .with_mode(TracingMode::Color)
+                .with_corners(f64::INFINITY)
+        )
+        .code,
+        "invalid-options"
+    );
+    assert_eq!(
+        mode(
+            TracingOptions::new()
+                .with_mode(TracingMode::Color)
+                .with_color_detail(f64::NAN)
+        )
+        .code,
+        "invalid-options"
+    );
+    assert_eq!(
+        mode(
+            TracingOptions::new()
+                .with_mode(TracingMode::Color)
+                .with_colors(0)
+        )
+        .code,
+        "invalid-options"
+    );
+    assert_eq!(
+        mode(
+            TracingOptions::new()
+                .with_mode(TracingMode::BlackAndWhite)
+                .with_strokes(true)
+                .with_stroke_width(0.0)
+        )
+        .code,
+        "invalid-options"
+    );
+    // The exact pipeline's own validation still fires for the default mode.
+    assert_eq!(
+        mode(TracingOptions::new().with_simplify_tolerance(-1.0)).code,
+        "invalid-options"
+    );
+}
+
+#[test]
+fn enhanced_continuous_tone_smoothing_is_loud() {
+    // A 40x40 two-axis colour ramp has 1600 distinct colours: continuous tone.
+    let (w, h) = (40u32, 40u32);
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            pixels.push([(x * 6) as u8, (y * 6) as u8, ((x + y) * 3) as u8, 255]);
+        }
+    }
+    let surface = rgba_surface(w, h, &pixels);
+    let options = TracingOptions::new()
+        .with_mode(TracingMode::Color)
+        .with_palette(TracingPalette::Limited)
+        .with_colors(4)
+        .with_noise(4);
+    let (traced, report) = trace(&surface, &options).expect("trace succeeds");
+    let codes = loss_codes(&report);
+    assert!(codes.contains(&"smooth-filter"), "{report}");
+    assert!(codes.contains(&"color-quantization"), "{report}");
+    assert!(codes.contains(&"color-bands"), "{report}");
+    assert!(!traced.items.is_empty());
+    let rerasterized = rasterize_ok(&traced);
+    let out = rerasterized.rgba8_pixels().expect("RGBA-8");
+    assert!(out.as_chunks::<4>().0.iter().all(|p| p[3] > 0));
 }

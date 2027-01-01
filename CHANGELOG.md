@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Enhanced raster tracing (`tracing` feature, eikogram/eikogram-rs#10): the
+  craft-trace pipeline ported with MIT/Apache attribution (`NOTICE`,
+  `LICENSE-MIT`, `LICENSE-APACHE`). New `TracingMode`, `TracingPalette`,
+  `TracingMethod` and `TracingPreset` types and the extended `TracingOptions`
+  (`mode`, `palette`, `method`, `colors`, `color_detail`, `threshold`, `noise`,
+  `paths`, `corners`, `snap_curves_to_lines`, `shapes`, `strokes`, `fills`,
+  `stroke_width`, `swatches`, `ignore_white`) with `with_*` builders:
+  quantisation modes (B&W threshold, grayscale k-means, median-cut + Oklab
+  k-means, Full Tone, Automatic, Document Library swatches), continuous-tone
+  smoothing, noise removal, sub-pixel edge placement with junction-cut shared
+  curves, cubic/line/arc/circle fitting, corner restoration, shape recognition
+  (ellipses emitted with `ArcTo`), and centre-line strokes. New loud loss codes
+  `thresholded`, `grayscale`, `smooth-filter`, `noise-removal` and
+  `overlap-flattened`. The default `TracingMode::Exact` pipeline and options
+  keep 0.1.x behaviour (claricle default compatibility).
+
 ## [0.1.7] — 2027-01-01
 
 ### Added

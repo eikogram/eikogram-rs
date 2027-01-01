@@ -3,10 +3,65 @@
 //!
 //! The optional `tracing` feature adds the inverse of the rasterization
 //! lane: [`trace`] turns an `eikopixel::Surface` into an Eikogram
-//! [`Drawing`] by colour-region extraction, pixel-boundary contour
-//! following, and polygon simplification. The feature depends only on
-//! `eikopixel` and is off by default so model-only consumers keep the
-//! crate's zero-dependency footprint.
+//! [`Drawing`]. The feature depends only on `eikopixel` and is off by
+//! default so model-only consumers keep the crate's zero-dependency footprint.
+//!
+//! ## Two pipelines
+//!
+//! * **[`TracingMode::Exact`]** is the 0.1.x pipeline and the default: every
+//!   distinct colour is kept exactly, each 4-connected single-colour region
+//!   becomes one filled path on the pixel grid, and boundaries are simplified
+//!   only when [`TracingOptions::simplify_tolerance`] is set. The default
+//!   options and behaviour of `eikogram` 0.1.x are unchanged.
+//! * **The enhanced pipeline** ([`TracingMode::BlackAndWhite`],
+//!   [`TracingMode::Grayscale`], [`TracingMode::Color`], selected by a
+//!   [`TracingPreset`] or by setting [`TracingOptions::mode`]) ports the
+//!   high-quality raster-to-vector pipeline of craft-trace (`craft-libs`
+//!   `crates/trace`, clean-room from the potrace paper and classic colour
+//!   quantisation, MIT OR Apache-2.0; see the repository `NOTICE`):
+//!
+//!   1. **Quantise** — luminance threshold (Black and White), 1-D k-means over
+//!      the luminance histogram (Grayscale), or a colour palette
+//!      ([`TracingPalette`]): exact colours, median cut (Otsu-gain cuts) + Oklab
+//!      weighted k-means (Limited), Full Tone, Automatic (flat-art detection
+//!      and clean levels), or Document Library swatches. Anti-aliased blend
+//!      pixels take no palette entry, colours noise split are merged, and
+//!      continuous-tone images are smoothed within their tones first.
+//!   2. **Remove noise** — whole 4-connected regions below
+//!      [`TracingOptions::noise`] merge, smallest first, into their most common
+//!      neighbouring colour.
+//!   3. **Follow boundaries** — pixel-crack edges of each colour layer link
+//!      into closed loops (outer loops clockwise, holes counter-clockwise,
+//!      diagonal pixels kept apart).
+//!   4. **Sub-pixel edges** — each crack moves to where the image says the edge
+//!      really is (read from the anti-aliased pixel column across it), and
+//!      outlines are cut at junctions so abutting regions share one curve.
+//!   5. **Curves** — corners are restored, straight runs become lines, round
+//!      outlines snap to true circles and arcs (with
+//!      [`TracingOptions::snap_curves_to_lines`]), and the rest is fitted with
+//!      least-squares cubic Béziers (Schneider's algorithm) within the
+//!      [`TracingOptions::paths`] tolerance.
+//!   6. **Shapes** — with [`TracingOptions::shapes`], outlines that are exactly
+//!      a circle/ellipse, rectangle (square or rounded, rotated) or regular
+//!      polygon are recognised and emitted as that shape (an ellipse as
+//!      `ArcTo` segments).
+//!   7. **Centre lines** — with [`TracingOptions::strokes`], colour components
+//!      no wider than [`TracingOptions::stroke_width`] are thinned to a
+//!      skeleton, moved to the middle of the ink and fitted as stroked open or
+//!      closed paths.
+//!
+//!   The drawing is mapped onto [`PathGeometry`] segments: `MoveTo`, `LineTo`,
+//!   `CubicTo`, `ArcTo` (recognised ellipses), and `Close`.
+//!
+//!   **Covered vs remaining from craft-trace** — not yet ported: full Flat Logo
+//!   field/unmixing mode (approximated by Automatic flat-colour quantisation
+//!   with sub-pixel edges and corner restoration), gradient detection and
+//!   gradient fills, `seam_fills`, auto grouping (parent paths), overlapping
+//!   layer stacking with enclosed-fill recursion (an `Overlapping` request falls
+//!   back to abutting and records `overlap-flattened`), JPEG deblocking,
+//!   cut-edge settlement of semi-transparent pixels, rare-colour preservation
+//!   for Automatic, and thin-arm extraction from wider shapes in centre-line
+//!   mode. Those are documented in the crate README.
 //!
 //! ## Geometry and conventions
 //!
@@ -16,32 +71,11 @@
 //! canvas of `surface.width x surface.height` device units (`scale = 1`, zero
 //! preamble), so `rasterize(trace(surface))` reproduces the surface.
 //!
-//! Each 4-connected, single-colour region becomes one filled path draw
-//! painted with that colour. The boundary loops of one region (outer
+//! In the exact mode each 4-connected, single-colour region becomes one filled
+//! path draw painted with that colour. The boundary loops of one region (outer
 //! contours and holes) are emitted together in one path with interior-on-the-
 //! right orientation, so the non-zero winding fill rule the rasterizer applies
 //! leaves holes unfilled and preserves nested and overlapping regions.
-//!
-//! ## Algorithm
-//!
-//! 1. **Surface decode** — any eikopixel colour type is read into straight
-//!    RGBA-8 (with stride handling). Pixels with alpha at or below
-//!    [`TracingOptions::alpha_threshold`] are background (transparent by
-//!    default).
-//! 2. **Palette** — distinct foreground colours are collected exactly; a
-//!    deterministic median-cut quantiser runs only when
-//!    [`TracingOptions::max_colors`] is set and the surface exceeds it.
-//! 3. **Regions** — the label grid is scanned row-major and each 4-connected
-//!    same-colour component is flood-filled.
-//! 4. **Contours** — boundary crack edges are directed with the region
-//!    interior on the right and followed into closed loops with a rightmost-
-//!    turn rule at diagonal pinch vertices, which separates touching loops.
-//! 5. **Simplification** — collinear grid vertices are merged exactly; an
-//!    optional Douglas–Peucker pass ([`TracingOptions::simplify_tolerance`])
-//!    reduces staircase boundaries within the tolerance.
-//! 6. **Emission** — regions are emitted in deterministic order (palette
-//!    colour order, then topmost/leftmost pixel), with contour and vertex
-//!    budgets bounding the output.
 //!
 //! ## Faithful or loud
 //!
@@ -51,17 +85,27 @@
 //! * `partial-alpha` — antialiased / partly transparent pixels (0 < alpha <
 //!   255) were flattened to opaque colour or, at the threshold, treated as
 //!   background;
-//! * `color-quantization` — distinct colours exceeded `max_colors` and were
-//!   reduced by median cut;
+//! * `color-quantization` — distinct colours exceeded the palette and were
+//!   reduced (median cut / k-means / swatches);
 //! * `color-bands` — more distinct colours than `color_bands_threshold` were
 //!   traced as flat regions (a non-flat gradient becomes colour bands);
 //! * `subpixel-boundary` — boundary vertices were moved by polygon
-//!   simplification (the boundary is otherwise snapped to the pixel grid);
+//!   simplification (the exact pipeline) or `simplify_tolerance` was ignored by
+//!   the curve-fitting pipeline;
 //! * `small-region` — regions below `min_region_area` were dropped;
 //! * `polygon-limit` / `vertex-limit` — the contour or vertex budget was
 //!   exhausted and components were skipped;
 //! * `color-space` — the surface declared a non-sRGB colour space, treated as
-//!   sRGB.
+//!   sRGB;
+//! * `thresholded` — Black and White mode reduced the image's colours to black
+//!   and white at the luminance threshold;
+//! * `grayscale` — Grayscale mode reduced the image's colours to gray levels;
+//! * `smooth-filter` — a continuous-tone image was smoothed with the
+//!   edge-preserving bilateral filter before quantisation;
+//! * `noise-removal` — regions below `noise` were merged into their neighbours
+//!   and/or small holes were filled;
+//! * `overlap-flattened` — `TracingMethod::Overlapping` was requested but the
+//!   trace used abutting layers.
 //!
 //! Failures that prevent tracing altogether answer as a [`TracingError`]
 //! (`invalid-options`, `empty-surface`, `surface-too-large`,
@@ -76,6 +120,18 @@ use crate::drawing::{Canvas, Draw, DrawBody, Drawing, PathDraw, Preamble};
 use crate::geometry::{CoordJoin, PathGeometry, Segment};
 use crate::paint::{Arrangement, Color, Fill, PathPaint};
 use crate::projection::LossReport;
+
+mod bezier;
+mod centerline;
+mod contour;
+mod fit;
+mod geom;
+mod outline;
+mod pipeline;
+mod quantize;
+mod restore;
+mod shapes;
+mod subpixel;
 
 /// The default pixel-count bound for tracing (16 Mi pixels, e.g. 4096x4096).
 pub const DEFAULT_MAX_PIXELS: u64 = 16 * 1024 * 1024;
@@ -113,20 +169,182 @@ impl fmt::Display for TracingError {
 
 impl std::error::Error for TracingError {}
 
+/// The tracing mode.
+///
+/// [`TracingMode::Exact`] is the default and reproduces the 0.1.x pixel-region
+/// pipeline exactly. The other modes select the enhanced pipeline (quantise,
+/// noise removal, sub-pixel edges, curve fitting).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TracingMode {
+    /// The 0.1.x pipeline: every distinct colour exact, boundary loops on the
+    /// pixel grid, optional Douglas–Peucker simplification (default).
+    #[default]
+    Exact,
+    /// Black and white: pixels darker than [`TracingOptions::threshold`] are
+    /// ink, then sub-pixel contours and curve fitting.
+    BlackAndWhite,
+    /// Grayscale: 1-D k-means over the luminance histogram
+    /// ([`TracingOptions::colors`] levels).
+    Grayscale,
+    /// Colour: palette quantisation as [`TracingOptions::palette`] asks.
+    Color,
+}
+
+/// Where Color mode's palette comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TracingPalette {
+    /// Keep every distinct colour exactly (the 0.1.x palette order). In Color
+    /// mode, [`TracingOptions::max_colors`] still triggers a Limited palette
+    /// when the surface exceeds it.
+    #[default]
+    Exact,
+    /// Median cut (Otsu-gain cuts) to [`TracingOptions::colors`] colours,
+    /// followed by Oklab-weighted k-means.
+    Limited,
+    /// As many colours as the image's tones need (photos, gradients), up to
+    /// 256; [`TracingOptions::color_detail`] sets how close two colours may be
+    /// and stay apart.
+    FullTone,
+    /// Flat art traces with exactly its own colours; other images use Full
+    /// Tone.
+    Automatic,
+    /// The most used colours of [`TracingOptions::swatches`], at most
+    /// [`TracingOptions::colors`], exactly as supplied.
+    DocumentLibrary,
+}
+
+/// How colour layers relate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TracingMethod {
+    /// Each colour traced on its own; neighbouring shapes share their edge
+    /// (default).
+    #[default]
+    Abutting,
+    /// Stacked layers. Not yet implemented: the trace falls back to Abutting
+    /// and records an `overlap-flattened` loss.
+    Overlapping,
+}
+
+/// Built-in tracing presets (craft-trace's Image Trace panel parameter sets).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TracingPreset {
+    /// The 0.1.x default: exact colours on the pixel grid (same as
+    /// [`TracingOptions::new`]).
+    #[default]
+    Exact,
+    /// Posterised colours: Automatic palette, 6 colours, Color detail 85.
+    AutoColor,
+    /// A photo's tones in Full Tone, 64 colours, Color detail 85, Noise 5.
+    HighFidelityPhoto,
+    /// A photo in 20 colours, Noise 10 (Overlapping requested; currently
+    /// recorded as `overlap-flattened`).
+    LowFidelityPhoto,
+    /// Colour, Limited, 3 colours, Noise 15.
+    ThreeColors,
+    /// Colour, Limited, 6 colours, Noise 8.
+    SixColors,
+    /// Colour, Limited, 16 colours, Noise 8.
+    SixteenColors,
+    /// Grayscale, 8 levels, Noise 15.
+    ShadesOfGray,
+    /// Black and White, threshold 128, Noise 5, snap curves to lines, white
+    /// ignored.
+    BlackAndWhiteLogo,
+    /// Black and White, threshold 150, Noise 20.
+    SketchedArt,
+    /// Black and White, threshold 200, Noise 90.
+    Silhouettes,
+    /// Black and White, threshold 128, Noise 20, white ignored.
+    LineArt,
+    /// Black and White, threshold 128, Corners 100, Noise 1, snap curves to
+    /// lines, white ignored.
+    TechnicalDrawing,
+    /// Black and White centre-line outlines: thin areas as centre-line
+    /// strokes, wider areas as 1 px outlines, white ignored.
+    Outline,
+    /// Flat-colour logos: Automatic palette, 8 colours, Paths 60, Noise 6,
+    /// snap curves to lines (approximates craft-trace's Flat Logo mode).
+    FlatLogo,
+}
+
+impl TracingPreset {
+    /// Every built-in preset in panel order.
+    pub const ALL: [TracingPreset; 15] = [
+        TracingPreset::Exact,
+        TracingPreset::AutoColor,
+        TracingPreset::HighFidelityPhoto,
+        TracingPreset::LowFidelityPhoto,
+        TracingPreset::ThreeColors,
+        TracingPreset::SixColors,
+        TracingPreset::SixteenColors,
+        TracingPreset::ShadesOfGray,
+        TracingPreset::BlackAndWhiteLogo,
+        TracingPreset::SketchedArt,
+        TracingPreset::Silhouettes,
+        TracingPreset::LineArt,
+        TracingPreset::TechnicalDrawing,
+        TracingPreset::Outline,
+        TracingPreset::FlatLogo,
+    ];
+
+    /// The preset's display name.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            TracingPreset::Exact => "Exact",
+            TracingPreset::AutoColor => "Auto Color",
+            TracingPreset::HighFidelityPhoto => "High Fidelity Photo",
+            TracingPreset::LowFidelityPhoto => "Low Fidelity Photo",
+            TracingPreset::ThreeColors => "3 Colors",
+            TracingPreset::SixColors => "6 Colors",
+            TracingPreset::SixteenColors => "16 Colors",
+            TracingPreset::ShadesOfGray => "Shades of Gray",
+            TracingPreset::BlackAndWhiteLogo => "Black and White Logo",
+            TracingPreset::SketchedArt => "Sketched Art",
+            TracingPreset::Silhouettes => "Silhouettes",
+            TracingPreset::LineArt => "Line Art",
+            TracingPreset::TechnicalDrawing => "Technical Drawing",
+            TracingPreset::Outline => "Outline",
+            TracingPreset::FlatLogo => "Flat Logo",
+        }
+    }
+
+    /// Looks a preset up by display name (case-insensitive; surrounding
+    /// brackets are ignored, as in `[Default]`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<TracingPreset> {
+        let key = name
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
+        TracingPreset::ALL
+            .iter()
+            .copied()
+            .find(|preset| preset.name().to_ascii_lowercase() == key)
+    }
+}
+
 /// Options for the raster -> vector tracing projection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TracingOptions {
     /// Pixels with alpha at or below this value are background. The default
-    /// `0` treats only fully transparent pixels as background.
+    /// `0` treats only fully transparent pixels as background. The enhanced
+    /// modes use `max(alpha_threshold, 128)` so that anti-aliased cut-out
+    /// edges trace as background, and record any partial-alpha pixels in the
+    /// `partial-alpha` loss.
     pub alpha_threshold: u8,
     /// Douglas–Peucker simplification tolerance in output units (pixels).
     /// `0.0` (the default) keeps the exact pixel-boundary geometry after
-    /// collinear merging.
+    /// collinear merging. In the enhanced modes the fitting tolerance comes
+    /// from [`TracingOptions::paths`]; a positive value here is ignored and
+    /// recorded as a `subpixel-boundary` loss.
     pub simplify_tolerance: f64,
     /// Maximum number of palette colours; `None` (the default) keeps every
     /// distinct colour exactly. When a surface exceeds the limit its colours
     /// are quantised by median cut and a `color-quantization` loss is
-    /// recorded.
+    /// recorded. In the enhanced Color mode with [`TracingPalette::Exact`]
+    /// this also triggers a Limited palette when exceeded.
     pub max_colors: Option<usize>,
     /// Regions with fewer pixels than this are dropped with a `small-region`
     /// loss. The default `0` keeps every region, including single-pixel ones.
@@ -145,6 +363,48 @@ pub struct TracingOptions {
     /// Distinct foreground colour count above which a `color-bands` loss is
     /// recorded (a non-flat gradient is represented as flat colour bands).
     pub color_bands_threshold: usize,
+    /// The tracing mode. [`TracingMode::Exact`] (the default) keeps the 0.1.x
+    /// pipeline; the other modes select the enhanced pipeline.
+    pub mode: TracingMode,
+    /// Where Color mode's palette comes from. Ignored in Exact mode.
+    pub palette: TracingPalette,
+    /// How colour layers relate. Ignored in Exact mode.
+    pub method: TracingMethod,
+    /// Palette colour count for Limited / Full Tone / Automatic / Document
+    /// Library (clamped to 2–256 when used). Default `6`.
+    pub colors: u32,
+    /// Color detail, 0 (few) – 100 (many), for Full Tone and Automatic.
+    /// Default `50.0`.
+    pub color_detail: f64,
+    /// Black and White: pixels whose Rec. 601 luminance is below this (0–255)
+    /// are ink. Default `128`.
+    pub threshold: u8,
+    /// Noise floor: 4-connected regions smaller than this many pixels are
+    /// merged into their most common neighbour. Default `0` (no noise removal).
+    pub noise: u32,
+    /// Paths (fidelity) 0–100: higher follows the pixels more tightly.
+    /// Default `50.0`.
+    pub paths: f64,
+    /// Corners 0–100: higher keeps more corners. Default `75.0`.
+    pub corners: f64,
+    /// Replace nearly-straight curves with straight lines; also snaps parts of
+    /// circles to true arcs. Default `false`.
+    pub snap_curves_to_lines: bool,
+    /// Recognise circles/ellipses, rectangles and regular polygons and emit
+    /// them as exact shapes. Default `false`.
+    pub shapes: bool,
+    /// Trace components no wider than [`TracingOptions::stroke_width`] as
+    /// stroked centre lines (Create Strokes). Default `false`.
+    pub strokes: bool,
+    /// Trace areas as filled shapes (Create Fills). Default `true`.
+    pub fills: bool,
+    /// The widest feature (px) traced as a centre-line stroke. Default `10.0`.
+    pub stroke_width: f64,
+    /// Swatch colours for [`TracingPalette::DocumentLibrary`], sRGB.
+    pub swatches: Vec<[u8; 3]>,
+    /// Leave out areas whose palette colour is white or near-white (every
+    /// channel at least 245). Default `false`.
+    pub ignore_white: bool,
 }
 
 impl Default for TracingOptions {
@@ -158,6 +418,22 @@ impl Default for TracingOptions {
             max_vertices: DEFAULT_MAX_VERTICES,
             max_pixels: DEFAULT_MAX_PIXELS,
             color_bands_threshold: DEFAULT_COLOR_BANDS_THRESHOLD,
+            mode: TracingMode::Exact,
+            palette: TracingPalette::Exact,
+            method: TracingMethod::Abutting,
+            colors: 6,
+            color_detail: 50.0,
+            threshold: 128,
+            noise: 0,
+            paths: 50.0,
+            corners: 75.0,
+            snap_curves_to_lines: false,
+            shapes: false,
+            strokes: false,
+            fills: true,
+            stroke_width: 10.0,
+            swatches: Vec::new(),
+            ignore_white: false,
         }
     }
 }
@@ -200,6 +476,202 @@ impl TracingOptions {
         self
     }
 
+    /// The full option set of a built-in preset. `Exact` equals
+    /// [`TracingOptions::new`].
+    #[must_use]
+    pub fn preset(preset: TracingPreset) -> Self {
+        let d = TracingOptions::default();
+        let color = |colors: u32, paths: f64, corners: f64, noise: u32, method: TracingMethod| {
+            TracingOptions {
+                mode: TracingMode::Color,
+                palette: TracingPalette::Limited,
+                colors,
+                paths,
+                corners,
+                noise,
+                method,
+                ..TracingOptions::default()
+            }
+        };
+        let bw = |threshold: u8, paths: f64, corners: f64, noise: u32, snap: bool| TracingOptions {
+            mode: TracingMode::BlackAndWhite,
+            threshold,
+            paths,
+            corners,
+            noise,
+            ignore_white: true,
+            snap_curves_to_lines: snap,
+            ..TracingOptions::default()
+        };
+        match preset {
+            TracingPreset::Exact => d,
+            TracingPreset::AutoColor => TracingOptions {
+                palette: TracingPalette::Automatic,
+                color_detail: 85.0,
+                ..color(6, 65.0, 60.0, 16, TracingMethod::Abutting)
+            },
+            TracingPreset::HighFidelityPhoto => TracingOptions {
+                palette: TracingPalette::FullTone,
+                color_detail: 85.0,
+                ..color(64, 50.0, 50.0, 5, TracingMethod::Abutting)
+            },
+            TracingPreset::LowFidelityPhoto => {
+                color(20, 50.0, 50.0, 10, TracingMethod::Overlapping)
+            }
+            TracingPreset::ThreeColors => color(3, 50.0, 50.0, 15, TracingMethod::Abutting),
+            TracingPreset::SixColors => color(6, 50.0, 50.0, 8, TracingMethod::Abutting),
+            TracingPreset::SixteenColors => color(16, 50.0, 50.0, 8, TracingMethod::Abutting),
+            TracingPreset::ShadesOfGray => TracingOptions {
+                mode: TracingMode::Grayscale,
+                colors: 8,
+                paths: 50.0,
+                corners: 50.0,
+                noise: 15,
+                method: TracingMethod::Overlapping,
+                ..TracingOptions::default()
+            },
+            TracingPreset::BlackAndWhiteLogo => bw(128, 50.0, 75.0, 5, true),
+            TracingPreset::SketchedArt => bw(150, 50.0, 50.0, 20, false),
+            TracingPreset::Silhouettes => bw(200, 50.0, 50.0, 90, false),
+            TracingPreset::LineArt => bw(128, 50.0, 75.0, 20, false),
+            TracingPreset::TechnicalDrawing => bw(128, 50.0, 100.0, 1, true),
+            TracingPreset::Outline => TracingOptions {
+                fills: false,
+                strokes: true,
+                ..bw(128, 50.0, 75.0, 20, false)
+            },
+            TracingPreset::FlatLogo => TracingOptions {
+                mode: TracingMode::Color,
+                palette: TracingPalette::Automatic,
+                colors: 8,
+                paths: 60.0,
+                corners: 50.0,
+                noise: 6,
+                snap_curves_to_lines: true,
+                ..TracingOptions::default()
+            },
+        }
+    }
+
+    /// Replaces the options with a built-in preset's option set.
+    #[must_use]
+    pub fn with_preset(self, preset: TracingPreset) -> Self {
+        TracingOptions::preset(preset)
+    }
+
+    /// Sets the tracing mode (`Exact` is the 0.1.x pipeline).
+    #[must_use]
+    pub fn with_mode(mut self, mode: TracingMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Sets the Color mode palette source.
+    #[must_use]
+    pub fn with_palette(mut self, palette: TracingPalette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    /// Sets how colour layers relate.
+    #[must_use]
+    pub fn with_method(mut self, method: TracingMethod) -> Self {
+        self.method = method;
+        self
+    }
+
+    /// Sets the palette colour count.
+    #[must_use]
+    pub fn with_colors(mut self, colors: u32) -> Self {
+        self.colors = colors;
+        self
+    }
+
+    /// Sets the Color detail (0–100).
+    #[must_use]
+    pub fn with_color_detail(mut self, color_detail: f64) -> Self {
+        self.color_detail = color_detail;
+        self
+    }
+
+    /// Sets the Black and White luminance threshold.
+    #[must_use]
+    pub fn with_threshold(mut self, threshold: u8) -> Self {
+        self.threshold = threshold;
+        self
+    }
+
+    /// Sets the noise floor in pixels (0 disables noise removal).
+    #[must_use]
+    pub fn with_noise(mut self, noise: u32) -> Self {
+        self.noise = noise;
+        self
+    }
+
+    /// Sets the Paths fidelity (0–100).
+    #[must_use]
+    pub fn with_paths(mut self, paths: f64) -> Self {
+        self.paths = paths;
+        self
+    }
+
+    /// Sets the Corners sensitivity (0–100).
+    #[must_use]
+    pub fn with_corners(mut self, corners: f64) -> Self {
+        self.corners = corners;
+        self
+    }
+
+    /// Sets whether nearly-straight curves snap to lines (and arcs to
+    /// circles).
+    #[must_use]
+    pub fn with_snap_curves_to_lines(mut self, snap: bool) -> Self {
+        self.snap_curves_to_lines = snap;
+        self
+    }
+
+    /// Sets whether recognised shapes are emitted exactly.
+    #[must_use]
+    pub fn with_shapes(mut self, shapes: bool) -> Self {
+        self.shapes = shapes;
+        self
+    }
+
+    /// Sets whether thin components are traced as stroked centre lines.
+    #[must_use]
+    pub fn with_strokes(mut self, strokes: bool) -> Self {
+        self.strokes = strokes;
+        self
+    }
+
+    /// Sets whether areas are traced as filled shapes.
+    #[must_use]
+    pub fn with_fills(mut self, fills: bool) -> Self {
+        self.fills = fills;
+        self
+    }
+
+    /// Sets the widest feature traced as a centre-line stroke, in pixels.
+    #[must_use]
+    pub fn with_stroke_width(mut self, stroke_width: f64) -> Self {
+        self.stroke_width = stroke_width;
+        self
+    }
+
+    /// Sets the swatch colours for [`TracingPalette::DocumentLibrary`].
+    #[must_use]
+    pub fn with_swatches(mut self, swatches: Vec<[u8; 3]>) -> Self {
+        self.swatches = swatches;
+        self
+    }
+
+    /// Sets whether white/near-white areas are left out.
+    #[must_use]
+    pub fn with_ignore_white(mut self, ignore_white: bool) -> Self {
+        self.ignore_white = ignore_white;
+        self
+    }
+
     fn validate(&self) -> Result<(), TracingError> {
         if !self.simplify_tolerance.is_finite() || self.simplify_tolerance < 0.0 {
             return Err(TracingError::new(
@@ -215,6 +687,41 @@ impl TracingOptions {
                 "invalid-options",
                 "max_colors must be at least 1",
             ));
+        }
+        if self.mode != TracingMode::Exact {
+            for (name, value) in [
+                ("color_detail", self.color_detail),
+                ("paths", self.paths),
+                ("corners", self.corners),
+            ] {
+                if !value.is_finite() {
+                    return Err(TracingError::new(
+                        "invalid-options",
+                        format!("{name} must be finite, got {value}"),
+                    ));
+                }
+            }
+            if self.colors == 0 {
+                return Err(TracingError::new(
+                    "invalid-options",
+                    "colors must be at least 2",
+                ));
+            }
+            if !self.stroke_width.is_finite() || self.stroke_width < 0.0 {
+                return Err(TracingError::new(
+                    "invalid-options",
+                    format!(
+                        "stroke_width must be finite and non-negative, got {}",
+                        self.stroke_width
+                    ),
+                ));
+            }
+            if self.strokes && self.stroke_width <= 0.0 {
+                return Err(TracingError::new(
+                    "invalid-options",
+                    "stroke_width must be positive when strokes are enabled",
+                ));
+            }
         }
         Ok(())
     }
@@ -307,6 +814,18 @@ pub fn trace(
         );
     }
     let rgba = decode_surface(surface)?;
+    if options.mode != TracingMode::Exact {
+        let drawing = pipeline::trace_enhanced(
+            width,
+            height,
+            surface.width,
+            surface.height,
+            &rgba,
+            options,
+            &mut report,
+        )?;
+        return Ok((drawing, report));
+    }
 
     // Collect the foreground colour histogram and partial-alpha statistics.
     let threshold = options.alpha_threshold;

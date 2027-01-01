@@ -68,10 +68,15 @@
 //!
 //! The optional `tracing` feature carries the inverse projection
 //! (claricle/claricle#148): [`tracing::trace`] turns an `eikopixel::Surface`
-//! into a [`Drawing`] by colour-region extraction, boundary tracing, and
-//! polygon simplification, reporting what pixels cannot represent in a
-//! [`LossReport`]. The feature depends only on `eikopixel` and is off by
-//! default.
+//! into a [`Drawing`]. The default `TracingMode::Exact` is the 0.1.x
+//! pipeline (colour-region extraction, boundary tracing, polygon
+//! simplification); `TracingMode::BlackAndWhite`, `TracingMode::Grayscale`
+//! and `TracingMode::Color` (also reachable through `TracingPreset`) run
+//! the enhanced pipeline ported from craft-trace: quantisation modes, noise
+//! removal, sub-pixel contour placement, shared curve fitting, shape
+//! recognition and centre-line strokes. Everything pixels cannot represent is
+//! reported in a [`LossReport`]. The feature depends only on `eikopixel` and
+//! is off by default.
 //!
 //! The optional `gradients` feature carries the gradient/alpha paint
 //! vocabulary: the `Gradient*` types, `FillStyle::Gradient`, and the
@@ -125,4 +130,7 @@ pub use raster::{rasterize, RasterOptions};
 pub use raster::{Raster, RasterFormat};
 pub use text::{BaselineMode, TextAnchor, TextDraw, TextNative, TextRun};
 #[cfg(feature = "tracing")]
-pub use tracing::{trace, FromSurface, TracingError, TracingOptions};
+pub use tracing::{
+    trace, FromSurface, TracingError, TracingMethod, TracingMode, TracingOptions, TracingPalette,
+    TracingPreset,
+};

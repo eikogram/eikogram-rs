@@ -1,0 +1,23 @@
+eikogram
+Copyright (c) 2026 Ribose Inc.
+Licensed under the BSD 3-Clause License (LICENSE).
+
+Third-party material: craft-trace (craft-libs)
+
+The raster -> vector tracing pipeline in `src/tracing.rs` and `src/tracing/`
+(`geom.rs`, `bezier.rs`, `outline.rs`, `restore.rs`, `fit.rs`, `shapes.rs`,
+`subpixel.rs`, `contour.rs`, `quantize.rs`, `centerline.rs`, `pipeline.rs`) is
+adapted from craft-trace, the clean-room Image Trace crate of craft-libs
+(https://github.com/storytold/craft-libs, crate `craft-libs/crates/trace`),
+which is itself written from the published ideas behind bitmap tracers (the
+potrace paper of P. Selinger and classic colour quantisation, P. Heckbert's
+median cut and S. Lloyd's k-means) and not from any existing implementation.
+
+craft-libs is Copyright (c) 2026 ArtCraft Team and the craft-libs contributors,
+licensed under the MIT License or the Apache License, Version 2.0, at your
+option (LICENSE-MIT, LICENSE-APACHE). The adapted code keeps that dual
+licence; the files carry per-file attribution comments naming the craft-trace
+source module. External dependencies of craft-trace (`craft-geom`, `kurbo`,
+`craft-image-codecs`, `serde`, `thiserror`) were not carried over: the geometry
+is internal (`src/tracing/geom.rs`), and surfaces are read from
+`eikopixel::Surface`.
