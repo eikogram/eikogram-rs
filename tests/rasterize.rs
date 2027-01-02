@@ -613,6 +613,31 @@ fn fill_opacity_and_run_opacity_are_applied() {
 
 #[cfg(feature = "gradients")]
 #[test]
+fn zero_run_opacity_skips_paint_without_a_loss() {
+    let mut drawing = Drawing::new(canvas(10.0, 10.0));
+    drawing.items.push(Item::Draw(Draw {
+        paint: PathPaint {
+            fill: Some(Fill::solid(RED)),
+            stroke: Some(Stroke::Solid {
+                color: BLUE,
+                width: Width::Scaled(1.0),
+                dash: None,
+                cap: Some(LineCap::Butt),
+                join: Some(LineJoin::Miter { limit: 4.0 }),
+                opacity: 1.0,
+            }),
+            opacity: 0.0,
+            ..PathPaint::default()
+        },
+        ..rect_draw(0.0, 0.0, 10.0, 10.0, PathPaint::default())
+    }));
+    let surface = rasterize(&drawing, &RasterOptions::new(1.0))
+        .expect("opacity-zero paint is invisible, not a loss");
+    assert_eq!(pixel(&surface, 5, 5), [0, 0, 0, 0]);
+}
+
+#[cfg(feature = "gradients")]
+#[test]
 fn gradient_fill_renders_instead_of_a_loss() {
     let gradient = eikogram::Gradient::linear(
         eikogram::GradientPoint::new(0.0, 0.0),

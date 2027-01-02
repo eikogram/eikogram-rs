@@ -401,6 +401,13 @@ impl Renderer<'_> {
             None => canvas_scale,
         };
 
+        // A fully transparent run paints nothing: skip it before paint
+        // resolution rather than recording an opacity-compositing loss.
+        #[cfg(feature = "gradients")]
+        if clamp_alpha(draw.paint.opacity) == 0.0 {
+            return;
+        }
+
         if let DrawBody::Image(image) = &draw.body {
             let transform = self.run_transform(draw, run_scale);
             let mask = self.compose_run_mask(draw, scope_clip);
