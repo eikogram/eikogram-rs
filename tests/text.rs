@@ -492,6 +492,20 @@ fn font_selection_matches_family_and_falls_back_deterministically() {
         expected.rgba8_pixels().expect("pixels")
     );
 
+    // A CSS fallback list resolves in order: an absent first family falls
+    // through to the next available family (quotes and whitespace ignored).
+    let mut listed = text_draw("H", 10.0, 100.0, 100.0);
+    listed.face = Some("No Such Family,  'ABeeZee' , sans-serif".to_string());
+    let surface = rasterize(
+        &text_drawing(listed, 100.0, 150.0),
+        &RasterOptions::new(1.0).with_fonts([FONT]),
+    )
+    .expect("fallback list selects the supplied family");
+    assert_eq!(
+        surface.rgba8_pixels().expect("pixels"),
+        expected.rgba8_pixels().expect("pixels")
+    );
+
     // A requested family that matches nothing falls back to the first face
     // and records the substitution.
     let mut unknown = text_draw("H", 10.0, 100.0, 100.0);

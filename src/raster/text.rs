@@ -195,7 +195,12 @@ fn localized_name(font: &FontRef<'_>, id: StringId) -> Option<String> {
 
 /// Normalizes a family name for matching: trimmed, lowercased.
 fn normalize_family(name: &str) -> String {
-    name.trim().to_lowercase()
+    name.trim()
+        .trim_matches(['"', '\''])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// The supplied font set, parsed for face selection.
@@ -542,28 +547,35 @@ impl<'a> TextEngine<'a> {
         else {
             return self.faces.first().cloned();
         };
-        let needle = normalize_family(requested);
         let wanted_weight = requested_weight(text.weight);
-        let mut best: Option<(u8, f32, &FontFace)> = None;
-        for face in &self.faces {
-            if !face.families.iter().any(|family| family == &needle) {
+        // CSS font-family is a fallback list: try each family in order and
+        // select the best matching face for the first family present.
+        for family in requested.split(',') {
+            let needle = normalize_family(family);
+            if needle.is_empty() {
                 continue;
             }
-            let italic_penalty = u8::from(face.italic != text.italic);
-            let weight_penalty = (face.weight - wanted_weight).abs();
-            let better = match best {
-                None => true,
-                Some((best_italic, best_weight, _)) => {
-                    italic_penalty < best_italic
-                        || (italic_penalty == best_italic && weight_penalty < best_weight)
+            let mut best: Option<(u8, f32, &FontFace)> = None;
+            for face in &self.faces {
+                if !face.families.iter().any(|name| name == &needle) {
+                    continue;
                 }
-            };
-            if better {
-                best = Some((italic_penalty, weight_penalty, face));
+                let italic_penalty = u8::from(face.italic != text.italic);
+                let weight_penalty = (face.weight - wanted_weight).abs();
+                let better = match best {
+                    None => true,
+                    Some((best_italic, best_weight, _)) => {
+                        italic_penalty < best_italic
+                            || (italic_penalty == best_italic && weight_penalty < best_weight)
+                    }
+                };
+                if better {
+                    best = Some((italic_penalty, weight_penalty, face));
+                }
             }
-        }
-        if let Some((_, _, face)) = best {
-            return Some(face.clone());
+            if let Some((_, _, face)) = best {
+                return Some(face.clone());
+            }
         }
         let fallback = self.faces.first()?.clone();
         losses.push(
