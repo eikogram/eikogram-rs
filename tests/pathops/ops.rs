@@ -2040,8 +2040,12 @@ fn grid_split() {
 }
 
 #[test]
-#[ignore = "benchmark: prints how long Unite takes on 1000 circles; run by hand with --ignored"]
+#[ignore = "performance budget gate; run explicitly with --ignored or in CI"]
 fn timing_unite_1000_circles() {
+    let budget_ms = std::env::var("EIKOGRAM_PATHOPS_UNITE_1000_BUDGET_MS")
+        .ok()
+        .and_then(|value| value.parse::<u128>().ok())
+        .unwrap_or(30_000);
     let mut seed = 0x1234_5678_u64;
     let mut rnd = || {
         seed ^= seed << 13;
@@ -2059,11 +2063,16 @@ fn timing_unite_1000_circles() {
         .collect();
     let t = std::time::Instant::now();
     let r = pathfinder(PathfinderOp::Unite, &circles);
+    let elapsed_ms = t.elapsed().as_millis();
     assert_eq!(r.len(), 1, "Unite gives one compound shape");
     println!(
-        "unite 1000 circles: {} ms, {} anchors",
-        t.elapsed().as_millis(),
+        "unite 1000 circles: {elapsed_ms} ms, {} anchors",
         r[0].path.anchor_count()
+    );
+    assert!(
+        elapsed_ms <= budget_ms,
+        "pathops Unite on 1000 circles took {elapsed_ms} ms, over the {budget_ms} ms budget; \
+         set EIKOGRAM_PATHOPS_UNITE_1000_BUDGET_MS to override"
     );
 }
 

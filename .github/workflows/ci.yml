@@ -52,3 +52,6 @@ jobs:
 
       - name: Run tests (all features)
         run: cargo test --all-features --locked
+
+      - name: Pathops performance budget
+        run: cargo test --features pathops --test pathops timing_unite_1000_circles -- --ignored --nocapture
